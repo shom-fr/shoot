@@ -17,6 +17,7 @@ from . import hydrology as shydrology
 from . import log as slog
 from . import meta as smeta
 from . import plot as splot
+from . import sofar as ssofar
 from .eddies import eddies2d as seddies
 from .eddies import track as strack
 
@@ -32,12 +33,12 @@ def get_parser():
         Configured argument parser with all subcommands.
     """
     parser = argparse.ArgumentParser(
-        description="shoot interface",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description="SHOOT command line interface: detection, tracking and diagnostics of eddies.",
+        formatter_class=_HelpFormatter,
     )
     slog.add_logging_parser_arguments(parser)
 
-    subparsers = parser.add_subparsers(help="sub-command help")
+    subparsers = parser.add_subparsers(title="commands")
 
     add_parser_eddies(subparsers)
 
@@ -68,6 +69,15 @@ def main():
 
 # %% eddies
 
+EDDIES_DESCRIPTION = """\
+Eddies detection, tracking and diagnostics.
+
+Typical workflows:
+  - detect then track: "detect" on each date, then "track-detected" on the detection files;
+  - detect and track in one go: "track" on a time series of currents;
+  - diagnostics: "diags" on a detection or tracking file and 3D data of the same date.
+"""
+
 
 def add_parser_eddies(subparsers):
     """Add eddies subparser with detection, tracking, and diagnostics commands
@@ -85,11 +95,12 @@ def add_parser_eddies(subparsers):
     # Setup argument parser
     parser_eddies = subparsers.add_parser(
         "eddies",
-        help="eddies detection and tracking",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        help="eddies detection, tracking and diagnostics",
+        description=EDDIES_DESCRIPTION,
+        formatter_class=_HelpFormatter,
     )
 
-    subparsers_eddies = parser_eddies.add_subparsers(help="sub-command help")
+    subparsers_eddies = parser_eddies.add_subparsers(title="commands")
     add_parser_eddies_detect(subparsers_eddies)
     add_parser_eddies_track(subparsers_eddies)
     add_parser_eddies_track_detected(subparsers_eddies)
@@ -101,92 +112,133 @@ def add_parser_eddies(subparsers):
 # %% eddies shared helpers
 
 
+class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
+    """Show default values and keep the line breaks of descriptions"""
+
+    def _get_help_string(self, action):
+        # Default values None and False carry no information
+        if action.default is None or action.default is False:
+            return action.help
+        return super()._get_help_string(action)
+
+
+def _add_input_args(parser, help):
+    """Add the positional input file argument to a parser"""
+    parser.add_argument("nc_data_file", help=help, nargs="+")
+
+
+def _add_variable_args(parser):
+    """Add the arguments that select the input variables to a parser"""
+    group = parser.add_argument_group(
+        "input variables",
+        "Variables are found from their CF standard_name, or from the --meta-file specifications, "
+        "unless their name is given.",
+    )
+    group.add_argument("--u-name", help="name of the zonal (x) velocity variable")
+    group.add_argument("--v-name", help="name of the meridional (y) velocity variable")
+    group.add_argument(
+        "--ssh-name",
+        help="name of the SSH variable, otherwise the first of adt, sla, ssh and mdt found",
+    )
+    group.add_argument(
+        "--without-ssh",
+        help="ignore the SSH and contour a streamfunction computed from u and v",
+        action="store_true",
+    )
+
+
 def _add_detection_args(parser):
     """Add detection-related arguments to a parser"""
-    parser.add_argument(
+    group = parser.add_argument_group("detection parameters")
+    group.add_argument(
         "--window-center",
-        help="window size in km to find eddy centers",
+        help="size in km of the window used to compute the LNAM and find the eddy centers",
         default=50,
         type=float,
     )
-    parser.add_argument(
+    group.add_argument(
         "--window-fit",
-        help="window size in km to fit streamfunction and find contours",
+        help="size in km of the window around each center where the closed contours are searched",
         default=120,
         type=float,
     )
-    parser.add_argument(
+    group.add_argument(
         "--min-radius",
-        help="minimal eddy radius in km",
+        help="minimal radius in km of the detected eddies",
         default=20,
         type=float,
     )
-    parser.add_argument(
+    group.add_argument(
         "--max-ellipse-error",
-        help="maximal ellipse relative error (<1)",
+        help="maximal relative error (<1) of the ellipse fitted to a closed contour",
         default=0.05,
         type=float,
     )
-    parser.add_argument(
-        "--without-ssh",
-        help="do not use dataset ssh to compute contours",
+    group.add_argument(
+        "--parallel",
+        help="process the eddy centers, or the time steps, in parallel",
         action="store_true",
     )
-    parser.add_argument("--u-name", help="name of the U variable")
-    parser.add_argument("--v-name", help="name of the V variable")
-    parser.add_argument("--ssh-name", help="name of the SSH or streamfunction variable")
-    parser.add_argument("--parallel", help="use parallel mode", action="store_true")
-    parser.add_argument("--nb-procs", help="number of procs to use in parallel mode", type=int)
-
-
-def _add_output_args(parser, netcdf_default, figure_default=None):
-    """Add output file arguments to a parser"""
-    parser.add_argument(
-        "--to-netcdf",
-        help="save results to this netcdf file",
-        default=netcdf_default,
+    group.add_argument(
+        "--nb-procs",
+        help="number of processes in parallel mode, all the available cores by default",
+        type=int,
     )
+
+
+def _add_output_args(parser, netcdf_default, netcdf_help, figure_default=None, figure_help=None):
+    """Add output file arguments to a parser"""
+    group = parser.add_argument_group("outputs")
+    group.add_argument("--to-netcdf", help=netcdf_help, default=netcdf_default)
     if figure_default is not None:
-        parser.add_argument(
-            "--to-figure",
-            help="save results to this figure file",
-            default=figure_default,
-        )
+        group.add_argument("--to-figure", help=figure_help, default=figure_default)
+    return group
 
 
 def _add_meta_args(parser):
     """Add meta config file argument to a parser"""
-    parser.add_argument(
+    group = parser.add_argument_group("metadata")
+    group.add_argument(
         "--meta-file",
-        help="xoa.meta config file to help reading input datasets",
+        help="xoa.meta specifications to find the dimensions, coordinates and variables of the "
+        "input files: name of registered specifications, such as croco, or path to a .cfg file",
         type=str,
     )
 
 
-def _add_tracking_args(parser):
-    """Add tracking-related arguments to a parser"""
-    parser.add_argument(
+def _add_tracking_args(parser, dates=True):
+    """Add tracking-related arguments to a parser, with the date range if `dates`"""
+    group = parser.add_argument_group("tracking parameters")
+    group.add_argument(
         "--nbackward",
-        help="number of backward steps possible for tracking",
+        help="maximal number of time steps back to look for the parent of an eddy, "
+        "i.e. during which an eddy can be missed and still continue its track",
         default=10,
         type=int,
     )
-    parser.add_argument(
+    group.add_argument(
         "--drift-speed",
         help="characteristic eddy drift speed in km/day used for the tracking search distance",
         default=6.5,
         type=float,
     )
-    parser.add_argument(
+    if dates:
+        _add_date_range_args(group)
+    return group
+
+
+def _add_date_range_args(group):
+    """Add the tracking date range arguments to an argument group"""
+    group.add_argument(
         "-b",
         "--begin-date",
-        help="Start date for tracking",
+        help="first date of the tracking, the first date of the input files by default",
         type=pd.to_datetime,
     )
-    parser.add_argument(
+    group.add_argument(
         "-e",
         "--end-date",
-        help="End date for tracking",
+        help="last date of the tracking, the last date of the input files by default",
         type=pd.to_datetime,
     )
 
@@ -225,20 +277,54 @@ def add_parser_eddies_detect(subparsers):
     parser_eddies_detect = subparsers.add_parser(
         "detect",
         help="detect eddies",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description=DETECT_DESCRIPTION,
+        formatter_class=_HelpFormatter,
     )
     add_arguments_eddies_detect(parser_eddies_detect)
     parser_eddies_detect.set_defaults(func=main_eddies_detect)
     return parser_eddies_detect
 
 
+DETECT_DESCRIPTION = """\
+Detect eddies from currents, and from the SSH if available.
+
+Input: netcdf file(s) with u and v, and optionally the SSH, on a horizontal grid. Several files
+are opened as one dataset. With a time dimension, the first time step is used, or all of them
+with --all. 3D currents need --level to select a vertical level.
+
+Output: a netcdf file with one observation (obs dimension) per eddy, and a figure with --plot.
+"""
+
+
 def add_arguments_eddies_detect(parser):
-    parser.add_argument("nc_data_file", help="input netcdf data file", nargs="+")
+    _add_input_args(parser, "input netcdf file(s) with u, v and optionally the SSH")
+    group = parser.add_argument_group("time and vertical level")
+    group.add_argument(
+        "--all",
+        help="detect at all the time steps instead of the first one (requires a time dimension)",
+        action="store_true",
+    )
+    group.add_argument(
+        "--level",
+        help="index of the vertical level to use with 3D currents, negative values "
+        "count from the end (e.g. -1 for the surface of CROCO files)",
+        type=int,
+    )
+    _add_variable_args(parser)
     _add_detection_args(parser)
-    _add_output_args(parser, "eddies.detect.nc", "eddies.detect.png")
+    outputs = _add_output_args(
+        parser,
+        "eddies.detect.nc",
+        "netcdf file of the detected eddies",
+        "eddies.detect.png",
+        "figure file of the detected eddies, written with --plot",
+    )
+    outputs.add_argument(
+        "--plot",
+        help="plot the eddies over the SSH and currents (first time step with --all)",
+        action="store_true",
+    )
     _add_meta_args(parser)
-    parser.add_argument("--all", help="Detect on all time steps", action="store_true")
-    parser.add_argument("--plot", help="Plot first time detection", action="store_true")
 
 
 def main_eddies_detect(parser, args):
@@ -246,8 +332,12 @@ def main_eddies_detect(parser, args):
     _load_meta(args, logger)
     ds = _open_datasets(args, logger)
 
+    # A scalar time coordinate (single date file) is not a time dimension
     time = smeta.get_time(ds)
-    if time is not None:
+    has_time_dim = time is not None and time.name in ds.dims
+    if args.all and not has_time_dim:
+        parser.error("--all requires a time dimension in the input file")
+    if has_time_dim:
         if not args.all:
             logger.warning("Selecting the first time step")
             ds = ds.isel({time.name: 0})
@@ -256,6 +346,21 @@ def main_eddies_detect(parser, args):
 
     # Get variables
     u, v, ssh = _get_uv_ssh(args, ds)
+
+    # Select a vertical level: currents must be 2D (3D with time for --all)
+    ndim = 3 if args.all else 2
+    if args.level is not None and u.ndim > ndim:
+        zdim = smeta.get_zdim(u)
+        ds = ds.isel({zdim: args.level})
+        logger.info(f"Using the vertical level {zdim}={args.level}")
+        u, v, ssh = _get_uv_ssh(args, ds)
+    elif args.level is not None:
+        logger.warning("Currents have no vertical dimension: --level ignored")
+    if u.ndim != ndim:
+        parser.error(
+            f"currents must have {ndim} dimensions, but {u.name} has dimensions {u.dims}: "
+            "use --level to select a vertical level"
+        )
 
     # Detect
     logger.debug("Starting detections")
@@ -296,16 +401,18 @@ def main_eddies_detect(parser, args):
     # Plot
     if args.plot:
         logger.debug("Plotting detections")
-        if args.all:
-            ds = ds.isel({time.name: 0})
         fig, ax = splot.create_map(smeta.get_lon(u), smeta.get_lat(u), figsize=(8, 5))
-        ds.adt.plot(
-            ax=ax,
-            transform=splot.pcarr,
-            add_colorbar=False,
-            cmap="Spectral_r",
-            alpha=0.6,
-        )
+        if ssh is not None:
+            ssh_plot = ssh.isel({time.name: 0}) if args.all else ssh
+            ssh_plot.plot(
+                x=smeta.get_lon(ssh_plot).name,
+                y=smeta.get_lat(ssh_plot).name,
+                ax=ax,
+                transform=splot.pcarr,
+                add_colorbar=False,
+                cmap="Spectral_r",
+                alpha=0.6,
+            )
 
         if args.all:
             plt.quiver(
@@ -340,26 +447,52 @@ def add_parser_eddies_track(subparsers):
     parser_eddies_track = subparsers.add_parser(
         "track",
         help="detect and track eddies",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description=TRACK_DESCRIPTION,
+        formatter_class=_HelpFormatter,
     )
     add_arguments_eddies_track(parser_eddies_track)
     parser_eddies_track.set_defaults(func=main_eddies_track)
     return parser_eddies_track
 
 
+TRACK_DESCRIPTION = """\
+Detect eddies at all the time steps of a time series of currents, then track them.
+
+Input: netcdf file(s) with u and v, and optionally the SSH, with a time dimension. Several files
+are opened as one dataset.
+
+With --update, only the last time step is detected and the new eddies are appended to the tracks
+of an existing tracking file.
+
+Output: a netcdf file with one observation (obs dimension) per eddy and per date and one entry
+(eddies dimension) per track, and a figure with --plot.
+"""
+
+
 def add_arguments_eddies_track(parser):
-    parser.add_argument("nc_data_file", help="input netcdf data file", nargs="+")
+    _add_input_args(parser, "input netcdf file(s) with u, v and optionally the SSH, with a time dimension")
+    _add_variable_args(parser)
     _add_detection_args(parser)
-    _add_output_args(parser, "eddies.track.nc", "eddies.track.png")
-    _add_meta_args(parser)
-    _add_tracking_args(parser)
-    parser.add_argument(
+    group = _add_tracking_args(parser)
+    group.add_argument(
         "--update",
-        help="Update tracking based on the already tracked file",
+        help="tracking file to update with the eddies detected at the last time step",
         nargs=1,
         type=str,
     )
-    parser.add_argument("--plot", help="Plot first time detection", action="store_true")
+    outputs = _add_output_args(
+        parser,
+        "eddies.track.nc",
+        "netcdf file of the tracked eddies",
+        "eddies.track.png",
+        "figure file of the tracks, written with --plot",
+    )
+    outputs.add_argument(
+        "--plot",
+        help="plot the eddies of the last time step and their tracks",
+        action="store_true",
+    )
+    _add_meta_args(parser)
 
 
 def _eddies_track(parser, args, logger, ds):
@@ -514,28 +647,46 @@ def add_parser_eddies_track_detected(subparsers):
     parser_eddies_track_detected = subparsers.add_parser(
         "track-detected",
         help="track already detected eddies",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description=TRACK_DETECTED_DESCRIPTION,
+        formatter_class=_HelpFormatter,
     )
     add_arguments_eddies_track_detected(parser_eddies_track_detected)
     parser_eddies_track_detected.set_defaults(func=main_eddies_track_detected)
     return parser_eddies_track_detected
 
 
+TRACK_DETECTED_DESCRIPTION = """\
+Track eddies already detected by "shoot eddies detect".
+
+Input: detection netcdf files, typically one per date. They are merged in the order given, which
+must be the chronological order.
+
+Output: a netcdf file with one observation (obs dimension) per eddy and per date and one entry
+(eddies dimension) per track.
+"""
+
+
 def add_arguments_eddies_track_detected(parser):
-    parser.add_argument("nc_data_files", help="list of detected netcdf file", nargs="+")
     parser.add_argument(
+        "nc_data_files",
+        help="detection netcdf files written by shoot eddies detect, in chronological order",
+        nargs="+",
+    )
+    _add_tracking_args(parser, dates=False)
+    group = parser.add_argument_group("unused", "Accepted for compatibility, but not used.")
+    _add_date_range_args(group)
+    group.add_argument(
         "--max-ellipse-error",
         help="maximal ellipse relative error (<1)",
         default=0.05,
         type=float,
     )
-    parser.add_argument(
+    group.add_argument(
         "--without-ssh",
         help="do not use dataset ssh to compute contours",
         action="store_true",
     )
-    _add_output_args(parser, "eddies.track.nc")
-    _add_tracking_args(parser)
+    _add_output_args(parser, "eddies.track.nc", "netcdf file of the tracked eddies")
 
 
 def _eddies_track_detected(parser, args, logger, dss):
@@ -570,41 +721,65 @@ def main_eddies_track_detected(parser, args):
 def add_parser_eddies_diags(subparsers):
     parser_eddies_diags = subparsers.add_parser(
         "diags",
-        help="makes diags on already tracked/detected files",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        help="diagnostics of already detected or tracked eddies",
+        description=DIAGS_DESCRIPTION,
+        formatter_class=_HelpFormatter,
     )
     add_arguments_eddies_diags(parser_eddies_diags)
     parser_eddies_diags.set_defaults(func=main_eddies_diags)
     return parser_eddies_diags
 
 
+DIAGS_DESCRIPTION = """\
+Diagnostics of already detected or tracked eddies at one date.
+
+Inputs: a data file, then a detection or tracking file. The data file is:
+  - with --acoustic-shoot: 3D temperature, salinity and depth (or a sound speed variable cs);
+  - with --acoustic-sofar: SOFAR features (z_sld, z_min_ops, z_max_ops) on a horizontal grid.
+
+Outputs: a netcdf file of the eddies of the selected date and a figure of their acoustic impact.
+"""
+
+
 def add_arguments_eddies_diags(parser):
     parser.add_argument(
         "nc_data_files",
-        help="input netcdf 3d data and already tracked eddies files",
+        help="data netcdf file, then detection or tracking netcdf file",
         nargs=2,
         type=str,
     )
-    parser.add_argument(
+    group = parser.add_argument_group("diagnostics", "Choose one acoustic diagnostic.")
+    acoustic = group.add_mutually_exclusive_group()
+    acoustic.add_argument(
+        "--acoustic-shoot",
+        help="acoustic impact from the sound speed ducts computed by SHOOT from 3D data",
+        action="store_true",
+    )
+    acoustic.add_argument(
+        "--acoustic-sofar",
+        help="acoustic impact from SOFAR features given as data file",
+        action="store_true",
+    )
+    group.add_argument("--density", help="density anomaly (not implemented yet)", action="store_true")
+    group.add_argument(
         "--rfactor",
-        help="distance in radius to search outside profiles (>1)",
+        help="size of the area around an eddy where the outside profiles are taken, in boundary radii (>1)",
         default=1.2,
         type=float,
     )
-    parser.add_argument(
-        "--to-figure",
-        help="save detections to this figure file",
-        default="diags.png",
-    )
-    parser.add_argument(
+    group.add_argument(
         "-d",
         "--date",
-        help="date (yyyy/mm/dd)",
-        nargs=1,
+        help="date (yyyy-mm-dd), the nearest date of the data file is used, the last date by default",
         type=str,
     )
-    parser.add_argument("--acoustic", help="Acoustic impact diag", action="store_true")
-    parser.add_argument("--density", help="Density anomaly diag", action="store_true")
+    _add_output_args(
+        parser,
+        "eddies.diags.nc",
+        "netcdf file of the eddies of the selected date",
+        "diags.png",
+        "figure file of the acoustic impact of the eddies",
+    )
     _add_meta_args(parser)
 
 
@@ -629,25 +804,37 @@ def main_eddies_diags(parser, args):
     ds_3d = xr.open_mfdataset(args.nc_data_files[0])
 
     # Compute the sound celerity
-    if not hasattr(ds_3d, "cs") and args.acoustic:
+    if not hasattr(ds_3d, "cs") and args.acoustic_shoot:
         ct = gsw.conversions.CT_from_pt(smeta.get_salt(ds_3d), smeta.get_temp(ds_3d))
         pres = gsw.conversions.p_from_z(smeta.get_depth(ds_3d), smeta.get_lat(ds_3d))
         ds_3d["cs"] = gsw.density.sound_speed(ds_3d.salt, ct, pres)
 
-    # time range
-    time = ds_3d.time  # smeta.get_time(ds_3d)
-    try:
-        # select in data file
+    # Select the date in the data file: a scalar time coordinate (single date file)
+    # is not a time dimension and needs no selection
+    time = smeta.get_time(ds_3d, errors="ignore")
+    date = None
+    if time is not None and time.name in ds_3d.dims:
         if args.date:
-            date = args.date
-            ds_3d = ds_3d.sel({time.name: date})
+            ds_3d = ds_3d.sel({time.name: np.datetime64(args.date)}, method="nearest")
         else:
-            logger.info("select last date")
+            logger.info("Selecting the last date")
             ds_3d = ds_3d.isel({time.name: -1})
-            # select in track file
+        date = ds_3d[time.name].values
+    elif time is not None:
+        date = time.values
+        if args.date:
+            logger.warning(f"Single date data file: --date ignored, using {date}")
+    elif args.date:
+        logger.warning("No time in the data file: --date only selects the eddies")
+        date = np.datetime64(args.date)
+
+    # Select the same day in the eddies file
+    if date is not None and "time" in ds_eddies:
+        date = np.datetime64(date, "D")
+        logger.info(f"Selecting the eddies of {date}")
         ds_eddies = _sel_eddies(ds_eddies, date)
-    except ValueError:
-        ...
+        if ds_eddies.sizes.get("obs", 0) == 0:
+            parser.error(f"No eddies found at {date} in {args.nc_data_files[1]}")
 
     # eddies reconstruction
     eddies_r = seddies.Eddies2D.reconstruct(ds_eddies)
@@ -655,23 +842,37 @@ def main_eddies_diags(parser, args):
     if args.density:
         logger.warning("Density diagnostics not yet implemented")
 
-    if args.acoustic:
-        # anomaly construction
-        shydrology.compute_anomalies(eddies_r, ds_3d.cs, r_factor=args.rfactor)
+    if args.acoustic_shoot or args.acoustic_sofar:
+        if args.acoustic_shoot:
+            # anomaly construction
+            shydrology.compute_anomalies(eddies_r, ds_3d.cs, r_factor=args.rfactor)
 
-        # acoustic points
-        sacoustic.acoustic_points(eddies_r)
+            # acoustic points
+            sacoustic.acoustic_points(eddies_r)
+            background = smeta.get_ssh(ds_3d, errors="ignore")
+            title = "SSH"
+
+        else:
+            ssofar.acoustic_points_sofar(eddies_r, ds_3d, r_factor=args.rfactor)
+            background = ds_3d["z_sld"] if "z_sld" in ds_3d else None
+            title = "Surface duct thickness"
+
+        # Save
+        logger.debug("Saving diagnostics to netcdf")
+        eddies_r.to_netcdf(args.to_netcdf)
+        logger.info(f"Diagnostics saved to: {args.to_netcdf}")
 
         # plot
-        fig, ax = splot.create_map(ds_3d.lon_rho, ds_3d.lat_rho, figsize=(8, 5))
-        ds_3d.zeta.plot(
-            x="lon_rho",
-            y="lat_rho",
-            cmap="cmo.dense",
-            ax=ax,
-            add_colorbar=False,
-            transform=splot.pcarr,
-        )
+        fig, ax = splot.create_map(smeta.get_lon(ds_3d), smeta.get_lat(ds_3d), figsize=(8, 5))
+        if background is not None:
+            background.plot(
+                x=smeta.get_lon(background).name,
+                y=smeta.get_lat(background).name,
+                cmap="cmo.dense",
+                ax=ax,
+                add_colorbar=False,
+                transform=splot.pcarr,
+            )
 
         colors = ["k", "#009E73", "#E69F00"]
         labels = ["peu impactant", "impactant", "très impactant"]
@@ -679,9 +880,6 @@ def main_eddies_diags(parser, args):
         norm = BoundaryNorm([0, 1, 2, 3], cmap.N)
 
         for eddy in eddies_r.eddies:
-            # if eddy.acoustic_impact < 1 :
-            #     continue
-
             eddy.plot_previ(transform=splot.pcarr, lw=1)
             cmb = ax.scatter(
                 eddy.ellipse.lon,
@@ -699,8 +897,8 @@ def main_eddies_diags(parser, args):
         for label in cbar.ax.get_yticklabels():
             label.set_rotation(-90)
             label.set_va("center")
-        plt.title("SSH")
+        plt.title(title)
         plt.tight_layout()
 
         plt.savefig(args.to_figure)
-        logger.info(f"Detections plot saved to: {args.to_figure}")
+        logger.info(f"Diagnostics plot saved to: {args.to_figure}")

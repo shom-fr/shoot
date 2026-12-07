@@ -27,9 +27,12 @@ class Field2D:
         grid where computation will be performed
     r_factor : float, default 1.2
         Radius factor for selecting outside profiles.
+    grid : shoot.grid.Grid2D, optional
+        Grid information of `ds`. Pass the same instance for all the eddies
+        of a dataset to read the coordinates only once. Built from `ds` if not given.
     """
 
-    def __init__(self, eddy, eddies, ds, r_factor=1.2):
+    def __init__(self, eddy, eddies, ds, r_factor=1.2, grid=None):
         self.lon = eddy.lon
         self.lat = eddy.lat
         self.eddy = eddy
@@ -39,35 +42,34 @@ class Field2D:
             self.radius = eddy.eff_radius  # boundary contour radius in meters
 
         self.ds = ds
+        if grid is None:
+            grid = sgrid.Grid2D(ds)
+        else:
+            grid.check(ds)
+        self.grid = grid
 
-        self.xdim = smeta.get_xdim(self.ds, errors="raise")
-        self.ydim = smeta.get_ydim(self.ds, errors="raise")
-        self._jmax = len(self.ds[self.xdim])
-        self._imax = len(self.ds[self.ydim])
+        self.xdim = grid.xdim
+        self.ydim = grid.ydim
+        self._jmax = grid.jmax
+        self._imax = grid.imax
         self._r = r_factor
         self.eddies = eddies  # The whole eddies file
 
     @functools.cached_property
     def _dist(self):
-        lon_name = smeta.get_lon(self.ds).name
-        lat_name = smeta.get_lat(self.ds).name
-        dist = np.sqrt((self.ds[lon_name] - self.lon) ** 2 + (self.ds[lat_name] - self.lat) ** 2)
-        # dist = dist.transpose(lat_name, lon_name)
-        if len(self.ds[lon_name].dims) == 1:
-            dim_x = self.ds[lon_name].dims[0]
-            dim_y = self.ds[lat_name].dims[0]
-            dist = dist.transpose(dim_y, dim_x)
-        return dist.values
+        return np.sqrt((self.grid.lon2d - self.lon) ** 2 + (self.grid.lat2d - self.lat) ** 2)
+
+    @functools.cached_property
+    def _ij(self):
+        return np.unravel_index(np.argmin(self._dist), self._dist.shape)
 
     @property
     def _i(self):
-        # return np.unravel_index(np.argmin(self._dist), self.dens[lon_name].shape)[0]
-        return np.unravel_index(np.argmin(self._dist), self._dist.shape)[0]
+        return self._ij[0]
 
     @property
     def _j(self):
-        # return np.unravel_index(np.argmin(self._dist), self.dens[lon_name].shape)[1]
-        return np.unravel_index(np.argmin(self._dist), self._dist.shape)[1]
+        return self._ij[1]
 
     @functools.cached_property
     def profil_inside(self):
@@ -88,15 +90,7 @@ class Field2D:
         ndarray of bool
             True for points inside the eddy contour.
         """
-        if len(smeta.get_lon(self.ds).shape) == 1:
-            lon = [smeta.get_lon(self.ds).isel({self.xdim: xi}) for xi in x]
-        else:
-            lon = [smeta.get_lon(self.ds).isel({self.xdim: xi, self.ydim: yi}) for xi, yi in zip(x, y)]
-        if len(smeta.get_lat(self.ds).shape) == 1:
-            lat = [smeta.get_lat(self.ds).isel({self.ydim: yi}) for yi in y]
-        else:
-            lat = [smeta.get_lat(self.ds).isel({self.xdim: xi, self.ydim: yi}) for xi, yi in zip(x, y)]
-        points = np.array([lon, lat]).T
+        points = self.grid.lonlat(x, y)
 
         if hasattr(self.eddy, "x_vmax"):
             xx = self.eddy.x_vmax
@@ -108,11 +102,8 @@ class Field2D:
         return result
 
     def _xy(self, r):
-        dx, dy = sgrid.get_dx_dy(self.ds)
-        dxm = np.nanmean(dx)
-        dym = np.nanmean(dy)
-        nx = int(r * self.radius / dxm)
-        ny = int(r * self.radius / dym)
+        nx = int(r * self.radius / self.grid.dxm)
+        ny = int(r * self.radius / self.grid.dym)
 
         stepx = max(int(2 * nx / 10), 1)
         stepy = max(int(2 * ny / 10), 1)
@@ -170,15 +161,7 @@ class Field2D:
         ndarray of bool
             True for points outside all eddy contours.
         """
-        if len(smeta.get_lon(self.ds).shape) == 1:
-            lon = [smeta.get_lon(self.dens).isel({self.xdim: xi}) for xi in x]
-        else:
-            lon = [smeta.get_lon(self.ds).isel({self.xdim: xi, self.ydim: yi}) for xi, yi in zip(x, y)]
-        if len(smeta.get_lat(self.ds).shape) == 1:
-            lat = [smeta.get_lat(self.ds).isel({self.ydim: yi}) for yi in y]
-        else:
-            lat = [smeta.get_lat(self.ds).isel({self.xdim: xi, self.ydim: yi}) for xi, yi in zip(x, y)]
-        points = np.array([lon, lat]).T
+        points = self.grid.lonlat(x, y)
         result = np.ones(len(x)) * True
         for eddy in self.eddies.eddies:
             if hasattr(eddy, "x_eff"):
@@ -290,15 +273,17 @@ class Anomaly:
             dist = dist.transpose(dim_y, dim_x)
         return dist.values
 
+    @functools.cached_property
+    def _ij(self):
+        return np.unravel_index(np.argmin(self._dist), self._dist.shape)
+
     @property
     def _i(self):
-        # return np.unravel_index(np.argmin(self._dist), self.dens[lon_name].shape)[0]
-        return np.unravel_index(np.argmin(self._dist), self._dist.shape)[0]
+        return self._ij[0]
 
     @property
     def _j(self):
-        # return np.unravel_index(np.argmin(self._dist), self.dens[lon_name].shape)[1]
-        return np.unravel_index(np.argmin(self._dist), self._dist.shape)[1]
+        return self._ij[1]
 
     @functools.cached_property
     def depth_vector(self):
@@ -358,10 +343,13 @@ class Anomaly:
         result = snum.points_in_polygon(points, np.array([xx, yy]).T)
         return result
 
-    def _xy(self, r):
+    @functools.cached_property
+    def _dxm_dym(self):
         dx, dy = sgrid.get_dx_dy(self.dens)
-        dxm = np.nanmean(dx)
-        dym = np.nanmean(dy)
+        return float(np.nanmean(dx)), float(np.nanmean(dy))
+
+    def _xy(self, r):
+        dxm, dym = self._dxm_dym
         nx = int(r * self.radius / dxm)
         ny = int(r * self.radius / dym)
 

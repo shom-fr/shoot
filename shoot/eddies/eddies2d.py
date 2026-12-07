@@ -61,6 +61,15 @@ EDDY_VAR_ATTRS = {
     "y_vmax_contour": {"long_name": "Latitudes of the maximal speed contour", "units": "degrees_north"},
 }
 
+#: Optional diagnostics of the eddies, written to netcdf when computed for all the eddies
+EDDY_DIAG_ATTRS = {
+    "acoustic_impact": {
+        "long_name": "Acoustic impact, sum of the relative differences of the acoustic "
+        "parameters inside and outside the eddy",
+        "units": "1",
+    },
+}
+
 #: Minimal estimated sequential time (s) of the processing of the center
 #: candidates of a single field to automatically process them in parallel
 PARAL_MIN_SECONDS = 2.0
@@ -681,7 +690,7 @@ class Eddy:
             eddy_type = str(ds.eddy_type.values)
             track_id = None
 
-        return cls(
+        eddy = cls(
             ds.time.values,
             float(ds.x_cen.values),
             float(ds.y_cen.values),
@@ -708,6 +717,10 @@ class Eddy:
             float(ds.b_ell.values),
             float(ds.angle_ell.values),
         )
+        for name in EDDY_DIAG_ATTRS:
+            if name in ds:
+                setattr(eddy, name, float(ds[name].values))
+        return eddy
 
     def contains_points(self, lons, lats):
         points = np.array([lons, lats]).T
@@ -1135,6 +1148,9 @@ class Eddies2D:
         )
         for name, attrs in EDDY_VAR_ATTRS.items():
             ds[name].attrs.update(attrs)
+        for name, attrs in EDDY_DIAG_ATTRS.items():
+            if all(hasattr(e, name) for e in self.eddies):
+                ds[name] = ("obs", np.array([float(getattr(e, name)) for e in self.eddies]), attrs)
 
         if hasattr(self.eddies[0], "track_id"):  # tracking case
             ds = ds.assign(p_id=(("obs",), [e.track_id for e in self.eddies]))

@@ -4,9 +4,10 @@ Tests for grid utilities
 """
 
 import numpy as np
+import pytest
 import xarray as xr
 
-from shoot.grid import get_dx_dy, get_wx_wy
+from shoot.grid import Grid2D, get_dx_dy, get_wx_wy
 
 
 class TestGetDxDy:
@@ -120,3 +121,85 @@ class TestGetWxWy:
         assert wy > 20
         assert wx % 2 == 1
         assert wy % 2 == 1
+
+
+def _grid_dataset(layout, dtype="f8"):
+    """Regular 0.05° grid around 40°N with 1D or 2D coordinates
+
+    layout is "1d" (dims lat, lon), "2d" (dims y, x) or "2d_xy" (dims x, y).
+    """
+    lon = np.arange(40) * 0.05
+    lat = 40 + np.arange(30) * 0.05
+    lat2d, lon2d = np.meshgrid(lat, lon, indexing="ij")
+    attrs_lon = {"standard_name": "longitude"}
+    attrs_lat = {"standard_name": "latitude"}
+    if layout == "1d":
+        coords = {"lon": ("lon", lon.astype(dtype), attrs_lon), "lat": ("lat", lat.astype(dtype), attrs_lat)}
+        dims, shape = ("lat", "lon"), lat2d.shape
+    elif layout == "2d":
+        coords = {
+            "lon": (("y", "x"), lon2d.astype(dtype), attrs_lon),
+            "lat": (("y", "x"), lat2d.astype(dtype), attrs_lat),
+        }
+        dims, shape = ("y", "x"), lat2d.shape
+    else:
+        coords = {
+            "lon": (("x", "y"), lon2d.T.astype(dtype), attrs_lon),
+            "lat": (("x", "y"), lat2d.T.astype(dtype), attrs_lat),
+        }
+        dims, shape = ("x", "y"), lat2d.T.shape
+    return xr.Dataset({"field": (dims, np.zeros(shape))}, coords=coords)
+
+
+class TestGrid2D:
+    """Test the grid information shared by the eddies"""
+
+    def test_1d_and_2d_coordinates_give_same_grid(self):
+        """1D and 2D coordinates give the same 2D longitudes, latitudes and resolution"""
+        g1 = Grid2D(_grid_dataset("1d"))
+        g2 = Grid2D(_grid_dataset("2d"))
+        assert (g1.imax, g1.jmax) == (g2.imax, g2.jmax) == (30, 40)
+        np.testing.assert_array_equal(g1.lon2d, g2.lon2d)
+        np.testing.assert_array_equal(g1.lat2d, g2.lat2d)
+        assert g1.dxm == pytest.approx(g2.dxm)
+        assert g1.dym == pytest.approx(g2.dym)
+
+    def test_xy_dimension_order(self):
+        """Arrays are (Y, X) and dx/dy are not swapped when dims are stored as (X, Y)"""
+        ref = Grid2D(_grid_dataset("2d"))
+        g = Grid2D(_grid_dataset("2d_xy"))
+        assert (g.xdim, g.ydim) == ("x", "y")
+        assert g.lon2d.shape == (30, 40)
+        np.testing.assert_array_equal(g.lon2d, ref.lon2d)
+        np.testing.assert_array_equal(g.lat2d, ref.lat2d)
+        assert g.dxm == pytest.approx(ref.dxm)
+        assert g.dym == pytest.approx(ref.dym)
+
+    def test_dtype_is_preserved(self):
+        """Coordinates keep their dtype, so distances are computed as before"""
+        g = Grid2D(_grid_dataset("2d", dtype="f4"))
+        assert g.lon2d.dtype == np.float32
+        assert g.lat2d.dtype == np.float32
+
+    def test_mean_resolution(self):
+        """Mean resolution of a 0.05° grid around 40.7°N"""
+        g = Grid2D(_grid_dataset("1d"))
+        deg = 2 * np.pi * 6371e3 / 360
+        assert g.dym == pytest.approx(0.05 * deg, rel=1e-3)
+        assert g.dxm == pytest.approx(0.05 * deg * np.cos(np.radians(40.725)), rel=1e-2)
+
+    def test_lonlat(self):
+        """lonlat returns the coordinates of the given grid indices"""
+        g = Grid2D(_grid_dataset("1d"))
+        points = g.lonlat([0, 3, 39], [0, 2, 29])
+        assert points.shape == (3, 2)
+        np.testing.assert_allclose(points[:, 0], [0.0, 0.15, 1.95])
+        np.testing.assert_allclose(points[:, 1], [40.0, 40.1, 41.45])
+
+    def test_check(self):
+        """check accepts the dataset of the grid and rejects another size"""
+        ds = _grid_dataset("1d")
+        g = Grid2D(ds)
+        g.check(ds)
+        with pytest.raises(ValueError, match="incompatible"):
+            g.check(ds.isel(lon=slice(0, 20)))

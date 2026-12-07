@@ -45,3 +45,26 @@ def test_detect_eddies_parallel_modes(eddy_series):
     ds0 = eddy_series.isel(time=0)
     centers = Eddies2D.detect_eddies(ds0.u, ds0.v, 50, ssh=ds0.ssh, paral=True, nb_procs=2, **kw)
     assert _summary(centers) == _summary(seq.eddies[0])
+
+
+def test_acoustic_impact_netcdf_round_trip(eddy_series, tmp_path):
+    """The acoustic impact is written to netcdf only when computed, and read back"""
+    ds0 = eddy_series.isel(time=0)
+    eddies = Eddies2D.detect_eddies(
+        ds0.u, ds0.v, 50, window_fit=120, ssh=ds0.ssh, min_radius=10, ellipse_error=0.05, paral=False
+    )
+    assert len(eddies.eddies) == 2
+    assert "acoustic_impact" not in eddies.ds
+
+    for eddy, impact in zip(eddies.eddies, (0.5, 2.25)):
+        eddy.acoustic_impact = impact
+    path = tmp_path / "eddies.nc"
+    eddies.to_netcdf(path)
+
+    with xr.open_dataset(path) as ds:
+        np.testing.assert_array_equal(ds.acoustic_impact.values, [0.5, 2.25])
+        assert ds.acoustic_impact.attrs["units"] == "1"
+        reconstructed = Eddies2D.reconstruct(ds.load())
+    assert [e.acoustic_impact for e in reconstructed.eddies] == [0.5, 2.25]
+    # Written again from the reconstructed eddies
+    np.testing.assert_array_equal(reconstructed.ds.acoustic_impact.values, [0.5, 2.25])
