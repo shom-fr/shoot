@@ -186,7 +186,7 @@ class SOFAREddy:
     def acoustic_impact(self):
         ecs_in = self.ecs_inside
         iminops_in = self.iminops_inside
-        imaxops_in = self.iminc_inside
+        imaxops_in = self.imaxops_inside
         ecs_out = self.ecs_outside
         iminops_out = self.iminops_outside
         imaxops_out = self.imaxops_outside
@@ -216,14 +216,12 @@ def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
     Modifies eddies in-place by adding acoustic attributes.
     """
 
-    for eddy in eddies.eddies:
+    for i, eddy in enumerate(eddies.eddies):
         acous = SOFAREddy(Field2D(eddy, eddies, sofar, r_factor=r_factor))
         eddy.ecs_insides = acous.ecs_insides
         eddy.ecs_outsides = acous.ecs_outsides
-        eddy.iminc_insides = acous.iminc_insides
-        eddy.iminc_outsides = acous.iminc_outsides
-        eddy.imaxc_insides = acous.imaxc_insides
-        eddy.imaxc_outsides = acous.imaxc_outsides
-        eddy.mcp_insides = acous.mcp_insides
-        eddy.mcp_outsides = acous.mcp_outsides
+        eddy.iminops_insides = acous.iminops_insides
+        eddy.iminops_outsides = acous.iminops_outsides
+        eddy.imaxops_insides = acous.imaxops_insides
+        eddy.imaxops_outsides = acous.imaxops_outsides
         eddy.acoustic_impact = acous.acoustic_impact
