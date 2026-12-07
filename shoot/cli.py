@@ -551,7 +551,8 @@ def _eddies_track_detected(parser, args, logger, dss):
 
     # Save
     logger.debug("Saving tracking to netcdf")
-    tracks.save(args.to_netcdf)
+    #tracks.save(args.to_netcdf)
+    tracks.to_netcdf(args.to_netcdf)
     logger.info(f"Detections saved to: {args.to_netcdf}")
     return eddies, tracks
 
