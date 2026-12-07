@@ -10,6 +10,71 @@ from . import geo as sgeo
 from . import meta as smeta
 
 
+class Grid2D:
+    """Horizontal grid information computed once and shared by several eddies
+
+    Reads the longitudes, latitudes and mean resolution of a dataset once,
+    so that per-eddy computations do not access the dataset coordinates again.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset or xarray.DataArray
+        Dataset or data array with 1D or 2D longitude and latitude coordinates.
+
+    Attributes
+    ----------
+    xdim, ydim : str
+        Names of the X and Y dimensions.
+    jmax, imax : int
+        Sizes of the X and Y dimensions.
+    lon2d, lat2d : ndarray of shape (imax, jmax)
+        Longitudes and latitudes, broadcast to 2D, with their original dtype.
+    dxm, dym : float
+        Mean resolution along X and Y in meters.
+    """
+
+    def __init__(self, ds):
+        self.xdim = smeta.get_xdim(ds, errors="raise")
+        self.ydim = smeta.get_ydim(ds, errors="raise")
+        self.jmax = ds.sizes[self.xdim]
+        self.imax = ds.sizes[self.ydim]
+
+        lat2d, lon2d = xr.broadcast(smeta.get_lat(ds), smeta.get_lon(ds))
+        self.lon2d = lon2d.transpose(self.ydim, self.xdim).values
+        self.lat2d = lat2d.transpose(self.ydim, self.xdim).values
+
+        dx, dy = get_dx_dy(ds)
+        self.dxm = float(np.nanmean(dx))
+        self.dym = float(np.nanmean(dy))
+
+    def check(self, ds):
+        """Raise an error if `ds` does not have the dimensions of this grid"""
+        if ds.sizes.get(self.xdim) != self.jmax or ds.sizes.get(self.ydim) != self.imax:
+            raise ValueError(
+                f"Grid2D built for {self.ydim}={self.imax}, {self.xdim}={self.jmax}, "
+                f"incompatible with dataset sizes {dict(ds.sizes)}"
+            )
+
+    def lonlat(self, x, y):
+        """Longitudes and latitudes of grid points
+
+        Parameters
+        ----------
+        x : array-like of int
+            Grid indices along X.
+        y : array-like of int
+            Grid indices along Y.
+
+        Returns
+        -------
+        ndarray of shape (npts, 2)
+            Longitude and latitude of each point.
+        """
+        x = np.asarray(x, dtype=int)
+        y = np.asarray(y, dtype=int)
+        return np.array([self.lon2d[y, x], self.lat2d[y, x]]).T
+
+
 def get_dx_dy(da, dx=None, dy=None):
     """Compute local grid resolution in meters
 

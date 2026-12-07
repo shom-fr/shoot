@@ -8,7 +8,7 @@ Created on Fri Apr 17 15:25:20 2026
 import functools
 
 import numpy as np
-
+from . import grid as sgrid
 from .hydrology import Field2D
 
 
@@ -215,9 +215,11 @@ def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
     -----
     Modifies eddies in-place by adding acoustic attributes.
     """
+    # Grid coordinates and resolution read once for all eddies
+    grid = sgrid.Grid2D(sofar)
 
     for i, eddy in enumerate(eddies.eddies):
-        acous = SOFAREddy(Field2D(eddy, eddies, sofar, r_factor=r_factor))
+        acous = SOFAREddy(Field2D(eddy, eddies, sofar, r_factor=r_factor, grid=grid))
         eddy.ecs_insides = acous.ecs_insides
         eddy.ecs_outsides = acous.ecs_outsides
         eddy.iminops_insides = acous.iminops_insides
