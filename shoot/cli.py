@@ -240,6 +240,12 @@ def add_arguments_eddies_detect(parser):
     _add_meta_args(parser)
     parser.add_argument("--all", help="Detect on all time steps", action="store_true")
     parser.add_argument("--plot", help="Plot first time detection", action="store_true")
+    parser.add_argument(
+        "--level",
+        help="index of the vertical level to use with 3D currents, negative values "
+        "count from the end (e.g. -1 for the surface of CROCO files)",
+        type=int,
+    )
 
 
 def main_eddies_detect(parser, args):
@@ -261,6 +267,21 @@ def main_eddies_detect(parser, args):
 
     # Get variables
     u, v, ssh = _get_uv_ssh(args, ds)
+
+    # Select a vertical level: currents must be 2D (3D with time for --all)
+    ndim = 3 if args.all else 2
+    if args.level is not None and u.ndim > ndim:
+        zdim = smeta.get_zdim(u)
+        ds = ds.isel({zdim: args.level})
+        logger.info(f"Using the vertical level {zdim}={args.level}")
+        u, v, ssh = _get_uv_ssh(args, ds)
+    elif args.level is not None:
+        logger.warning("Currents have no vertical dimension: --level ignored")
+    if u.ndim != ndim:
+        parser.error(
+            f"currents must have {ndim} dimensions, but {u.name} has dimensions {u.dims}: "
+            "use --level to select a vertical level"
+        )
 
     # Detect
     logger.debug("Starting detections")
