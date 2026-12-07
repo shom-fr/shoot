@@ -12,8 +12,8 @@ import numpy as np
 from .hydrology import Field2D
 
 
-class DPCEddy:
-    """DPC based acoustic analysis for an eddy
+class SOFAREddy:
+    """SOFAR based acoustic analysis for an eddy
 
     Computes acoustic parameters both inside and outside an eddy,
     and calculates the acoustic impact (difference between inside/outside).
@@ -57,15 +57,19 @@ class DPCEddy:
 
     @functools.cached_property
     def iminc_insides(self):
-        return self.field2d.ds_inside.z_iminc
+        return self.field2d.ds_inside.z_min_global
 
     @functools.cached_property
     def iminops_insides(self):
-        return self.field2d.ds_inside.z_iminops
+        return self.field2d.ds_inside.z_min_ops
+
+    @functools.cached_property
+    def imaxops_insides(self):
+        return self.field2d.ds_inside.z_max_ops
 
     @functools.cached_property
     def mcp_insides(self):
-        return self.field2d.ds_inside.z_maxdeep
+        return self.field2d.ds_inside.z_max_global
 
     @functools.cached_property
     def ecs_outsides(self):
@@ -73,15 +77,19 @@ class DPCEddy:
 
     @functools.cached_property
     def iminc_outsides(self):
-        return self.field2d.ds_outside.z_iminc
+        return self.field2d.ds_outside.z_min_global
 
     @functools.cached_property
     def iminops_outsides(self):
-        return self.field2d.ds_outside.z_iminops
+        return self.field2d.ds_outside.z_min_ops
+
+    @functools.cached_property
+    def imaxops_outsides(self):
+        return self.field2d.ds_outside.z_max_ops
 
     @functools.cached_property
     def mcp_outsides(self):
-        return self.field2d.ds_outside.z_maxdeep
+        return self.field2d.ds_outside.z_max_global
 
     @functools.cached_property
     def ecs_inside(self):
@@ -104,6 +112,14 @@ class DPCEddy:
         return (
             self.iminops_insides.mean()
             if np.sum(np.isnan(self.iminops_insides)) < 0.5 * len(self.iminops_insides)
+            else np.nan
+        )
+
+    @functools.cached_property
+    def imaxops_inside(self):
+        return (
+            self.imaxops_insides.mean()
+            if np.sum(np.isnan(self.imaxops_insides)) < 0.5 * len(self.imaxops_insides)
             else np.nan
         )
 
@@ -140,6 +156,14 @@ class DPCEddy:
         )
 
     @functools.cached_property
+    def imaxops_outside(self):
+        return (
+            self.imaxops_outsides.mean()
+            if np.sum(np.isnan(self.imaxops_outsides)) < 0.5 * len(self.imaxops_outsides)
+            else np.nan
+        )
+
+    @functools.cached_property
     def mcp_outside(self):
         return (
             self.mcp_outsides.mean()
@@ -161,21 +185,26 @@ class DPCEddy:
     @functools.cached_property
     def acoustic_impact(self):
         ecs_in = self.ecs_inside
-        iminops_in = self.iminc_inside
+        iminops_in = self.iminops_inside
+        imaxops_in = self.iminc_inside
         ecs_out = self.ecs_outside
-        iminops_out = self.iminc_outside
+        iminops_out = self.iminops_outside
+        imaxops_out = self.imaxops_outside
 
-        d_iminops = DPCEddy._distance(iminops_in, iminops_out)
-        d_ecs = DPCEddy._distance(ecs_in, ecs_out)
+        d = 0
+        d += SOFAREddy._distance(iminops_in, iminops_out)
+        d += SOFAREddy._distance(imaxops_in, imaxops_out)
+        d += SOFAREddy._distance(ecs_in, ecs_out)
 
-        return d_iminops + d_ecs
+        return d
 
 
-def acoustic_points_dpc(eddies, dpc, r_factor=1.2):
+def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
     """Compute acoustic impact for all eddies
 
     Adds acoustic parameters (ecs, iminc, mcp) inside and outside
-    each eddy, plus overall acoustic impact metric.
+    each eddy computed from SOFAR algorithm, 
+    plus overall acoustic impact metric.
 
     Parameters
     ----------
@@ -188,11 +217,13 @@ def acoustic_points_dpc(eddies, dpc, r_factor=1.2):
     """
 
     for eddy in eddies.eddies:
-        acous = DPCEddy(Field2D(eddy, eddies, dpc, r_factor=r_factor))
+        acous = SOFAREddy(Field2D(eddy, eddies, sofar, r_factor=r_factor))
         eddy.ecs_insides = acous.ecs_insides
         eddy.ecs_outsides = acous.ecs_outsides
         eddy.iminc_insides = acous.iminc_insides
         eddy.iminc_outsides = acous.iminc_outsides
+        eddy.imaxc_insides = acous.imaxc_insides
+        eddy.imaxc_outsides = acous.imaxc_outsides
         eddy.mcp_insides = acous.mcp_insides
         eddy.mcp_outsides = acous.mcp_outsides
         eddy.acoustic_impact = acous.acoustic_impact
