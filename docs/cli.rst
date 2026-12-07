@@ -171,6 +171,9 @@ observation per eddy along the ``obs`` dimension. The contours are sampled along
     * - ``track_id``, ``is_parent``
       - track number and parent flag, filled by the tracking
       -
+    * - ``acoustic_impact``
+      - acoustic impact, written by :command:`shoot eddies diags`
+      - 1
 
 The global attributes give the detection parameters (``window_center``, ``window_fit``,
 ``min_radius``). With ``--all``, the eddies of all the dates are concatenated along ``obs``.

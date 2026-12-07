@@ -54,7 +54,7 @@ Outputs
 -------
 
 - ``--to-netcdf`` (``eddies.diags.nc``): the eddies of the selected date, see :ref:`cli` for the
-  variables. The acoustic impact is not written in this file yet.
+  variables, with their acoustic impact in the ``acoustic_impact`` variable.
 - ``--to-figure`` (``diags.png``): map of the eddies coloured by acoustic impact: low below 1,
   significant from 1 to 2, strong above 2. The background is the SSH with ``--acoustic-shoot``,
   and the surface duct thickness ``z_sld`` with ``--acoustic-sofar``.
