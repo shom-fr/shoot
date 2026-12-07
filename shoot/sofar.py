@@ -11,6 +11,9 @@ import numpy as np
 from . import grid as sgrid
 from .hydrology import Field2D
 
+#: SOFAR variables read by :class:`SOFAREddy`
+SOFAR_VARIABLES = ["z_sld", "z_min_global", "z_max_global", "z_min_ops", "z_max_ops"]
+
 
 class SOFAREddy:
     """SOFAR based acoustic analysis for an eddy
@@ -211,10 +214,20 @@ def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
     eddies : Eddies2D
         Collection of eddies with anomaly attributes.
 
+    sofar : xarray.Dataset
+        SOFAR features on a horizontal grid, without time dimension.
+    r_factor : float, default 1.2
+        Radius factor for selecting outside profiles.
+
     Notes
     -----
     Modifies eddies in-place by adding acoustic attributes.
     """
+    # Load the variables used by SOFAREddy once: with a lazy or dask dataset,
+    # each per-eddy mean would otherwise read the file again
+    variables = [name for name in SOFAR_VARIABLES if name in sofar]
+    sofar = sofar[variables].load()
+
     # Grid coordinates and resolution read once for all eddies
     grid = sgrid.Grid2D(sofar)
 
