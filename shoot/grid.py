@@ -43,7 +43,8 @@ class Grid2D:
         self.lon2d = lon2d.transpose(self.ydim, self.xdim).values
         self.lat2d = lat2d.transpose(self.ydim, self.xdim).values
 
-        dx, dy = get_dx_dy(ds)
+        # get_dx_dy differentiates along the last axis for X: put Y before X
+        dx, dy = get_dx_dy(ds.transpose(self.ydim, self.xdim, ...))
         self.dxm = float(np.nanmean(dx))
         self.dym = float(np.nanmean(dy))
 
