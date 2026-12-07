@@ -763,16 +763,14 @@ def add_arguments_eddies_diags(parser):
     group.add_argument("--density", help="density anomaly (not implemented yet)", action="store_true")
     group.add_argument(
         "--rfactor",
-        help="size of the area around an eddy where the outside profiles are taken, "
-        "in boundary radii (>1)",
+        help="size of the area around an eddy where the outside profiles are taken, in boundary radii (>1)",
         default=1.2,
         type=float,
     )
     group.add_argument(
         "-d",
         "--date",
-        help="date (yyyy-mm-dd), the nearest date of the data file is used, "
-        "the last date by default",
+        help="date (yyyy-mm-dd), the nearest date of the data file is used, the last date by default",
         type=str,
     )
     _add_output_args(
@@ -882,7 +880,6 @@ def main_eddies_diags(parser, args):
         norm = BoundaryNorm([0, 1, 2, 3], cmap.N)
 
         for eddy in eddies_r.eddies:
-
             eddy.plot_previ(transform=splot.pcarr, lw=1)
             cmb = ax.scatter(
                 eddy.ellipse.lon,

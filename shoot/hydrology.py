@@ -273,19 +273,17 @@ class Anomaly:
             dist = dist.transpose(dim_y, dim_x)
         return dist.values
 
-
     @functools.cached_property
     def _ij(self):
-      return np.unravel_index(np.argmin(self._dist), self._dist.shape)
-    
+        return np.unravel_index(np.argmin(self._dist), self._dist.shape)
+
     @property
     def _i(self):
-      return self._ij[0]
-    
+        return self._ij[0]
+
     @property
     def _j(self):
-      return self._ij[1]
-
+        return self._ij[1]
 
     @functools.cached_property
     def depth_vector(self):
@@ -349,7 +347,7 @@ class Anomaly:
     def _dxm_dym(self):
         dx, dy = sgrid.get_dx_dy(self.dens)
         return float(np.nanmean(dx)), float(np.nanmean(dy))
-    
+
     def _xy(self, r):
         dxm, dym = self._dxm_dym
         nx = int(r * self.radius / dxm)

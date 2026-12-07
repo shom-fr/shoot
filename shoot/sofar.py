@@ -8,6 +8,7 @@ Created on Fri Apr 17 15:25:20 2026
 import functools
 
 import numpy as np
+
 from . import grid as sgrid
 from .hydrology import Field2D
 
@@ -206,7 +207,7 @@ def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
     """Compute acoustic impact for all eddies
 
     Adds acoustic parameters (ecs, iminc, mcp) inside and outside
-    each eddy computed from SOFAR algorithm, 
+    each eddy computed from SOFAR algorithm,
     plus overall acoustic impact metric.
 
     Parameters
