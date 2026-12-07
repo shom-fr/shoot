@@ -17,6 +17,7 @@ from . import hydrology as shydrology
 from . import log as slog
 from . import meta as smeta
 from . import plot as splot
+from . import sofar as ssofar
 from .eddies import eddies2d as seddies
 from .eddies import track as strack
 
@@ -246,8 +247,12 @@ def main_eddies_detect(parser, args):
     _load_meta(args, logger)
     ds = _open_datasets(args, logger)
 
+    # A scalar time coordinate (single date file) is not a time dimension
     time = smeta.get_time(ds)
-    if time is not None:
+    has_time_dim = time is not None and time.name in ds.dims
+    if args.all and not has_time_dim:
+        parser.error("--all requires a time dimension in the input file")
+    if has_time_dim:
         if not args.all:
             logger.warning("Selecting the first time step")
             ds = ds.isel({time.name: 0})
@@ -296,16 +301,18 @@ def main_eddies_detect(parser, args):
     # Plot
     if args.plot:
         logger.debug("Plotting detections")
-        if args.all:
-            ds = ds.isel({time.name: 0})
         fig, ax = splot.create_map(smeta.get_lon(u), smeta.get_lat(u), figsize=(8, 5))
-        ds.adt.plot(
-            ax=ax,
-            transform=splot.pcarr,
-            add_colorbar=False,
-            cmap="Spectral_r",
-            alpha=0.6,
-        )
+        if ssh is not None:
+            ssh_plot = ssh.isel({time.name: 0}) if args.all else ssh
+            ssh_plot.plot(
+                x=smeta.get_lon(ssh_plot).name,
+                y=smeta.get_lat(ssh_plot).name,
+                ax=ax,
+                transform=splot.pcarr,
+                add_colorbar=False,
+                cmap="Spectral_r",
+                alpha=0.6,
+            )
 
         if args.all:
             plt.quiver(
@@ -591,19 +598,26 @@ def add_arguments_eddies_diags(parser):
         default=1.2,
         type=float,
     )
-    parser.add_argument(
-        "--to-figure",
-        help="save detections to this figure file",
-        default="diags.png",
-    )
+    _add_output_args(parser, "eddies.diags.nc", "diags.png")
     parser.add_argument(
         "-d",
         "--date",
-        help="date (yyyy/mm/dd)",
-        nargs=1,
+        help="date (yyyy-mm-dd), the nearest date of the data file is used. "
+        "Default: last date of the data file",
         type=str,
     )
-    parser.add_argument("--acoustic", help="Acoustic impact diag", action="store_true")
+    acoustic = parser.add_mutually_exclusive_group()
+    acoustic.add_argument(
+        "--acoustic-shoot",
+        help="Acoustic impact diag from shoot duct computation",
+        action="store_true",
+    )
+    acoustic.add_argument(
+        "--acoustic-sofar",
+        help="Acoustic impact diag from sofar outputs. "
+        "Sofar features output is expected as input netcdf 3d data",
+        action="store_true",
+    )
     parser.add_argument("--density", help="Density anomaly diag", action="store_true")
     _add_meta_args(parser)
 
@@ -629,25 +643,37 @@ def main_eddies_diags(parser, args):
     ds_3d = xr.open_mfdataset(args.nc_data_files[0])
 
     # Compute the sound celerity
-    if not hasattr(ds_3d, "cs") and args.acoustic:
+    if not hasattr(ds_3d, "cs") and args.acoustic_shoot:
         ct = gsw.conversions.CT_from_pt(smeta.get_salt(ds_3d), smeta.get_temp(ds_3d))
         pres = gsw.conversions.p_from_z(smeta.get_depth(ds_3d), smeta.get_lat(ds_3d))
         ds_3d["cs"] = gsw.density.sound_speed(ds_3d.salt, ct, pres)
 
-    # time range
-    time = ds_3d.time  # smeta.get_time(ds_3d)
-    try:
-        # select in data file
+    # Select the date in the data file: a scalar time coordinate (single date file)
+    # is not a time dimension and needs no selection
+    time = smeta.get_time(ds_3d, errors="ignore")
+    date = None
+    if time is not None and time.name in ds_3d.dims:
         if args.date:
-            date = args.date
-            ds_3d = ds_3d.sel({time.name: date})
+            ds_3d = ds_3d.sel({time.name: np.datetime64(args.date)}, method="nearest")
         else:
-            logger.info("select last date")
+            logger.info("Selecting the last date")
             ds_3d = ds_3d.isel({time.name: -1})
-            # select in track file
+        date = ds_3d[time.name].values
+    elif time is not None:
+        date = time.values
+        if args.date:
+            logger.warning(f"Single date data file: --date ignored, using {date}")
+    elif args.date:
+        logger.warning("No time in the data file: --date only selects the eddies")
+        date = np.datetime64(args.date)
+
+    # Select the same day in the eddies file
+    if date is not None and "time" in ds_eddies:
+        date = np.datetime64(date, "D")
+        logger.info(f"Selecting the eddies of {date}")
         ds_eddies = _sel_eddies(ds_eddies, date)
-    except ValueError:
-        ...
+        if ds_eddies.sizes.get("obs", 0) == 0:
+            parser.error(f"No eddies found at {date} in {args.nc_data_files[1]}")
 
     # eddies reconstruction
     eddies_r = seddies.Eddies2D.reconstruct(ds_eddies)
@@ -655,23 +681,37 @@ def main_eddies_diags(parser, args):
     if args.density:
         logger.warning("Density diagnostics not yet implemented")
 
-    if args.acoustic:
-        # anomaly construction
-        shydrology.compute_anomalies(eddies_r, ds_3d.cs, r_factor=args.rfactor)
+    if args.acoustic_shoot or args.acoustic_sofar:
+        if args.acoustic_shoot:
+            # anomaly construction
+            shydrology.compute_anomalies(eddies_r, ds_3d.cs, r_factor=args.rfactor)
 
-        # acoustic points
-        sacoustic.acoustic_points(eddies_r)
+            # acoustic points
+            sacoustic.acoustic_points(eddies_r)
+            background = smeta.get_ssh(ds_3d, errors="ignore")
+            title = "SSH"
+
+        else:
+            ssofar.acoustic_points_sofar(eddies_r, ds_3d, r_factor=args.rfactor)
+            background = ds_3d["z_sld"] if "z_sld" in ds_3d else None
+            title = "Surface duct thickness"
+
+        # Save
+        logger.debug("Saving diagnostics to netcdf")
+        eddies_r.to_netcdf(args.to_netcdf)
+        logger.info(f"Diagnostics saved to: {args.to_netcdf}")
 
         # plot
-        fig, ax = splot.create_map(ds_3d.lon_rho, ds_3d.lat_rho, figsize=(8, 5))
-        ds_3d.zeta.plot(
-            x="lon_rho",
-            y="lat_rho",
-            cmap="cmo.dense",
-            ax=ax,
-            add_colorbar=False,
-            transform=splot.pcarr,
-        )
+        fig, ax = splot.create_map(smeta.get_lon(ds_3d), smeta.get_lat(ds_3d), figsize=(8, 5))
+        if background is not None:
+            background.plot(
+                x=smeta.get_lon(background).name,
+                y=smeta.get_lat(background).name,
+                cmap="cmo.dense",
+                ax=ax,
+                add_colorbar=False,
+                transform=splot.pcarr,
+            )
 
         colors = ["k", "#009E73", "#E69F00"]
         labels = ["peu impactant", "impactant", "très impactant"]
@@ -679,8 +719,6 @@ def main_eddies_diags(parser, args):
         norm = BoundaryNorm([0, 1, 2, 3], cmap.N)
 
         for eddy in eddies_r.eddies:
-            # if eddy.acoustic_impact < 1 :
-            #     continue
 
             eddy.plot_previ(transform=splot.pcarr, lw=1)
             cmb = ax.scatter(
@@ -699,8 +737,8 @@ def main_eddies_diags(parser, args):
         for label in cbar.ax.get_yticklabels():
             label.set_rotation(-90)
             label.set_va("center")
-        plt.title("SSH")
+        plt.title(title)
         plt.tight_layout()
 
         plt.savefig(args.to_figure)
-        logger.info(f"Detections plot saved to: {args.to_figure}")
+        logger.info(f"Diagnostics plot saved to: {args.to_figure}")
