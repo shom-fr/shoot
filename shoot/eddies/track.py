@@ -282,6 +282,11 @@ class Track:
     of associated :class:`~shoot.eddies.eddies2d.GriddedEddy2D` objects
     and their corresponding times.
 
+    The global information of the track (date of first detection, start
+    position and type) is taken from the first eddy given, which starts the
+    track. Use :meth:`reconstruct` to give it explicitly when the first
+    eddies of the track are not available.
+
     Parameters
     ----------
     eddy : GriddedEddy2D or list
@@ -296,6 +301,15 @@ class Track:
         Characteristic time scale for tracking in seconds.
     C : float, default 6.5
         Characteristic eddy drift speed (km/day).
+
+    Attributes
+    ----------
+    time_first : numpy.datetime64
+        Date of the first detection of the track.
+    lon_start, lat_start : float
+        Position of the first eddy of the track.
+    track_type : str
+        Type of the first eddy of the track.
     """
 
     def __init__(
@@ -314,10 +328,49 @@ class Track:
         self._dt = dt
         self._Tc = Tc
         self._C = C
+        # Global information of the track, from the eddy that starts it
+        self.time_first = self.times[0]
+        self.lon_start = self.eddies[0].lon
+        self.lat_start = self.eddies[0].lat
+        self.track_type = self.eddies[0].eddy_type
 
     @classmethod
-    def reconstruct(cls, eddies, times, number, dt, Tc, C=6.5):
-        return cls(eddies, times, number, dt, Tc, C)
+    def reconstruct(
+        cls, eddies, times, number, dt, Tc, C=6.5, *, time_first, lon_start, lat_start, track_type
+    ):
+        """Reconstruct a track from its last eddies and its global information
+
+        Parameters
+        ----------
+        eddies : list
+            Eddies of the track, possibly without the first ones.
+        times : list
+            Times of these eddies.
+        number : int
+            Unique track identifier.
+        dt : float
+            Time step between detections in seconds.
+        Tc : float
+            Characteristic time scale for tracking in seconds.
+        C : float, default 6.5
+            Characteristic eddy drift speed (km/day).
+        time_first : numpy.datetime64
+            Date of the first detection of the track.
+        lon_start, lat_start : float
+            Position of the first eddy of the track.
+        track_type : str
+            Type of the first eddy of the track.
+
+        Returns
+        -------
+        Track
+        """
+        track = cls(eddies, times, number, dt, Tc, C)
+        track.time_first = time_first
+        track.lon_start = lon_start
+        track.lat_start = lat_start
+        track.track_type = track_type
+        return track
 
     def update(self, eddy, time):
         self.eddies.append(eddy)
@@ -327,18 +380,18 @@ class Track:
     def ds(self):
         return xr.Dataset(
             {
-                "date_first_detection": (("eddies"), [self.times[0]]),
+                "date_first_detection": (("eddies"), [self.time_first]),
                 "date_last_detection": (("eddies"), [self.times[-1]]),
                 "life_time": (
                     ("eddies"),
-                    [(self.times[-1] - self.times[0]) / np.timedelta64(1, "D")],
+                    [(self.times[-1] - self.time_first) / np.timedelta64(1, "D")],
                     {"long_name": "Track life time", "units": "day"},
                 ),
-                "x_start": (("eddies"), [self.eddies[0].lon], {"units": "degrees_east"}),
-                "y_start": (("eddies"), [self.eddies[0].lat], {"units": "degrees_north"}),
+                "x_start": (("eddies"), [self.lon_start], {"units": "degrees_east"}),
+                "y_start": (("eddies"), [self.lat_start], {"units": "degrees_north"}),
                 "x_end": (("eddies"), [self.eddies[-1].lon], {"units": "degrees_east"}),
                 "y_end": (("eddies"), [self.eddies[-1].lat], {"units": "degrees_north"}),
-                "track_type": (("eddies"), [self.eddies[0].eddy_type]),
+                "track_type": (("eddies"), [self.track_type]),
             },
             # Tracks are identified by their number, not by their position along eddies
             coords={"eddies": ("eddies", [self.number], {"long_name": "Track number"})},
@@ -393,6 +446,12 @@ class Tracks:
             trace_eddies = []
             for j in range(len(tmp.obs)):
                 trace_eddies.append(seddies.Eddy.reconstruct(tmp.isel(obs=j), track=True))
+            # Global information of the track, read in the file since its first
+            # eddies may not be there
+            if "eddies" in ds.coords:
+                info = ds.sel(eddies=i)
+            else:  # former files: track numbers are the positions along eddies
+                info = ds.isel(eddies=int(i))
             track_eddies[i] = Track.reconstruct(
                 trace_eddies,
                 trace_times,
@@ -400,6 +459,10 @@ class Tracks:
                 eddies.dt,
                 eddies.dt * nback,
                 C,
+                time_first=info.date_first_detection.values[()],
+                lon_start=float(info.x_start.values),
+                lat_start=float(info.y_start.values),
+                track_type=str(info.track_type.values),
             )
         my_tracks = cls(eddies, nback, C)
         my_tracks.track_eddies = track_eddies
