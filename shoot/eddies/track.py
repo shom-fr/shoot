@@ -340,6 +340,8 @@ class Track:
                 "y_end": (("eddies"), [self.eddies[-1].lat], {"units": "degrees_north"}),
                 "track_type": (("eddies"), [self.eddies[0].eddy_type]),
             },
+            # Tracks are identified by their number, not by their position along eddies
+            coords={"eddies": ("eddies", [self.number], {"long_name": "Track number"})},
         )
 
 
