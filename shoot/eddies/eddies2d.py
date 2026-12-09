@@ -70,6 +70,21 @@ EDDY_DIAG_ATTRS = {
     },
 }
 
+#: Global attributes that describe eddies read from a PV file (:meth:`Eddies2D.from_pv`)
+PV_ATTRS = ("source", "pv_file", "eff_factor", "eff_contour")
+
+
+def _read_km(ds, name):
+    """Read a global attribute such as ``"50 km"`` as a float, None if absent or unknown"""
+    value = ds.attrs.get(name)
+    if value is None:
+        return
+    value = str(value).removesuffix("km").strip()
+    if value == "None":
+        return
+    return float(value)
+
+
 #: Minimal estimated sequential time (s) of the processing of the center
 #: candidates of a single field to automatically process them in parallel
 PARAL_MIN_SECONDS = 2.0
@@ -825,7 +840,7 @@ class Eddy:
         ro = vmax / (f * vmax_radius)
 
         return cls(
-            block.date,
+            block.date.astype("M8[ns]"),
             lon,
             lat,
             -1,
@@ -946,27 +961,97 @@ class Eddies2D:
         Window size (km) used for contour fitting.
     min_radius : float
         Minimum eddy radius (km).
+    attrs : dict, optional
+        Additional global attributes of :attr:`ds`, such as the origin of
+        eddies read from a PV file (:meth:`from_pv`).
+
+    Detection parameters may be None when unknown, as for eddies read from a
+    PV file: they are then not written to :attr:`ds`.
     """
 
-    def __init__(self, time, eddies, window_center, window_fit, min_radius):
+    def __init__(self, time, eddies, window_center, window_fit, min_radius, attrs=None):
         self.time = time
         self.eddies = eddies  # list of 2DRawEddies or Eddy object
         self.window_center = window_center
         self.window_fit = window_fit
         self.min_radius = min_radius
+        self.attrs = {} if attrs is None else dict(attrs)
 
     @classmethod
     def reconstruct(cls, ds):
-        window_center = float(ds.window_center[:-3])
-        window_fit = float(ds.window_fit[:-3])
-        min_radius = float(ds.min_radius[:-3])
+        window_center = _read_km(ds, "window_center")
+        window_fit = _read_km(ds, "window_fit")
+        min_radius = _read_km(ds, "min_radius")
+        attrs = {name: ds.attrs[name] for name in PV_ATTRS if name in ds.attrs}
         eddies = []
         track = hasattr(ds, "track_type")  # if ds.eddy_type.dims[0] == "obs" else True
         for i in range(len(ds.obs)):
             eddies.append(Eddy.reconstruct(ds.isel(obs=i), track))
             if i == 0:
                 time = ds.isel(obs=i).time.values
-        return cls(time, eddies, window_center, window_fit, min_radius)
+        return cls(time, eddies, window_center, window_fit, min_radius, attrs=attrs)
+
+    @classmethod
+    def from_pv(cls, path, window_center=None, window_fit=None, min_radius=None, eff_factor=1.3, npts=50):
+        """Reconstruct eddies from a "plan vecteur" (PV) file
+
+        Each eddy block of the file gives an :class:`Eddy`, built by
+        :meth:`Eddy.from_pv`: see it for what is read from the file and what is
+        deduced or approximated. Front blocks and other blocks are ignored.
+
+        Parameters
+        ----------
+        path : str
+            Path of the PV file.
+        window_center, window_fit, min_radius : float, optional
+            Detection parameters (km), not in a PV file. When None, they are
+            not written to :attr:`ds`.
+        eff_factor : float, default 1.3
+            Scaling factor of the boundary contour with respect to the maximum
+            velocity contour.
+        npts : int, default 50
+            Number of points of the contours.
+
+        Returns
+        -------
+        Eddies2D
+            Its time is the date of the eddies. A file without eddy gives no
+            eddy, at the date of the fronts if they have a single one,
+            otherwise at an unknown date (None).
+
+        Raises
+        ------
+        shoot.pv.PVError
+            If an eddy block is not valid, or if the eddies are not all at
+            the same date.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            from shoot.eddies.eddies2d import Eddies2D
+
+            eddies = Eddies2D.from_pv("structures.pv")
+            ds = eddies.ds
+        """
+        from .. import pv as spv  # shoot.pv imports shoot, which imports this module
+
+        pv = spv.read_pv(path)
+        dates = pv.dates
+        if pv.eddies and len(dates) > 1:
+            raise spv.PVError(
+                f"The eddies of PV file {str(path)!r} are not all at the same date: "
+                + ", ".join(str(date) for date in dates)
+            )
+        time = dates[0].astype("M8[ns]") if len(dates) == 1 else None
+        eddies = [Eddy.from_pv(block, eff_factor=eff_factor, npts=npts) for block in pv.eddies]
+        attrs = {
+            "source": "plan vecteur",
+            "pv_file": os.path.basename(str(path)),
+            "eff_factor": float(eff_factor),
+            "eff_contour": f"maximum velocity contour scaled by {eff_factor:g} around the center",
+        }
+        return cls(time, eddies, window_center, window_fit, min_radius, attrs=attrs)
 
     def test_eddy(eddy, min_radius):
         if eddy.is_eddy(min_radius):
@@ -1268,12 +1353,19 @@ class Eddies2D:
             {**common_data, **type_specific_data},
             coords={"time": (("obs"), np.repeat(self.time, len(self.eddies)))},
             attrs={
-                "window_center": f"{self.window_center} km",
-                "window_fit": f"{self.window_fit} km",
-                "min_radius": f"{self.min_radius} km",
+                **{
+                    name: f"{value} km"
+                    for name, value in [
+                        ("window_center", self.window_center),
+                        ("window_fit", self.window_fit),
+                        ("min_radius", self.min_radius),
+                    ]
+                    if value is not None
+                },
                 "project": "SHOOT",
                 "institution": "SHOM",
                 "contact": "jean.baptiste.roustan@shom.fr",
+                **self.attrs,
             },
         )
         for name, attrs in EDDY_VAR_ATTRS.items():
@@ -1369,6 +1461,65 @@ class EvolEddies2D:
             eddies_tmp.clean_track()
             eddies += eddies_tmp.eddies
         return cls(eddies)
+
+    @classmethod
+    def from_pv(cls, paths, window_center=None, window_fit=None, min_radius=None, eff_factor=1.3, npts=50):
+        """Reconstruct a time series of eddies from "plan vecteur" (PV) files
+
+        Each file gives an :class:`Eddies2D` with :meth:`Eddies2D.from_pv`, and
+        they are sorted by date, for instance to track them with
+        :func:`~shoot.eddies.track.track_eddies`.
+
+        Parameters
+        ----------
+        paths : list of str
+            Paths of the PV files, one per date, in any order.
+        window_center, window_fit, min_radius, eff_factor, npts
+            See :meth:`Eddies2D.from_pv`.
+
+        Returns
+        -------
+        EvolEddies2D
+
+        Raises
+        ------
+        shoot.pv.PVError
+            If a file is not valid, has no date (no eddy nor front), or if two
+            files are at the same date.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            from glob import glob
+
+            from shoot.eddies.eddies2d import EvolEddies2D
+            from shoot.eddies.track import track_eddies
+
+            evol = EvolEddies2D.from_pv(glob("pv/*.pv"))
+            tracks = track_eddies(evol, nbackward=10)
+        """
+        from .. import pv as spv  # shoot.pv imports shoot, which imports this module
+
+        eddies = [
+            Eddies2D.from_pv(
+                path,
+                window_center=window_center,
+                window_fit=window_fit,
+                min_radius=min_radius,
+                eff_factor=eff_factor,
+                npts=npts,
+            )
+            for path in paths
+        ]
+        for path, eddies2d in zip(paths, eddies):
+            if eddies2d.time is None:
+                raise spv.PVError(f"PV file {str(path)!r} has no date: no eddy nor front with a single date")
+        times = [eddies2d.time for eddies2d in eddies]
+        if len(set(times)) < len(times):
+            same = sorted(str(path) for path, time in zip(paths, times) if times.count(time) > 1)
+            raise spv.PVError("PV files at the same date: " + ", ".join(same))
+        return cls(sorted(eddies, key=lambda eddies2d: eddies2d.time))
 
     @classmethod
     def reconstruct(cls, ds):
@@ -1487,15 +1638,11 @@ class EvolEddies2D:
 
     @property
     def ds(self):
-        ds = None
-        for eddies in self.eddies:  # warning ifno eddies have been detected it crashes
-            if len(eddies.eddies) == 0:
-                continue
-            if ds is None:
-                ds = eddies.ds
-            else:
-                ds = xr.concat([ds, eddies.ds], dim="obs")
-        return ds
+        dss = [eddies.ds for eddies in self.eddies if len(eddies.eddies)]
+        if not dss:
+            return
+        # attributes that differ, such as the PV file name, are dropped
+        return xr.concat(dss, dim="obs", combine_attrs="drop_conflicts")
 
     @property
     def ds_track(self):

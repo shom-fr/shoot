@@ -5,11 +5,13 @@ import warnings
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from shoot import ShootWarning
 from shoot.core.contours import contour_steps
 from shoot.dyn import OMEGA
-from shoot.eddies.eddies2d import Eddies2D, Eddy
+from shoot.eddies.eddies2d import Eddies2D, Eddy, EvolEddies2D, _read_km
+from shoot.eddies.track import track_eddies
 from shoot.geo import m2deg
 from shoot.pv import PVBlock, PVError, parse_pair, parse_pv, read_pv
 
@@ -406,3 +408,131 @@ class TestEddyFromPV:
     def test_bad_eff_factor(self, eff_factor):
         with pytest.raises(ValueError, match="eff_factor must be positive"):
             Eddy.from_pv(circle_block(), eff_factor=eff_factor)
+
+
+def write_series(tmp_path, ndays=4, shift=0.02):
+    """PV files of two eddies that drift eastward by `shift` degrees a day"""
+    paths = []
+    for day in range(ndays):
+        time = DATE + np.timedelta64(day, "D")
+        eddies = [
+            make_eddy(14.5 + day * shift, 33.3, 0.3, "anticyclone"),
+            make_eddy(18.0 + day * shift, 35.0, 0.2, "cyclone", vmax=0.35),
+        ]
+        path = tmp_path / f"day{day}.pv"
+        Eddies2D(time, eddies, None, None, None).to_pv(path)
+        paths.append(path)
+    return paths
+
+
+class TestEddies2DFromPV:
+    """Eddies2D.from_pv"""
+
+    def test_eddies(self, shoot_pv):
+        path, eddies = shoot_pv
+        new = Eddies2D.from_pv(path)
+        assert new.time == DATE
+        assert new.time.dtype == np.dtype("M8[ns]")
+        assert [e.eddy_type for e in new.eddies] == [e.eddy_type for e in eddies]
+        assert all(e.time == new.time for e in new.eddies)
+        assert (new.window_center, new.window_fit, new.min_radius) == (None, None, None)
+
+    def test_attrs(self, shoot_pv):
+        ds = Eddies2D.from_pv(shoot_pv[0], window_center=50, window_fit=120, min_radius=20, eff_factor=1.2).ds
+        assert ds.attrs["window_center"] == "50 km"
+        assert ds.attrs["min_radius"] == "20 km"
+        assert ds.attrs["source"] == "plan vecteur"
+        assert ds.attrs["pv_file"] == "shoot.pv"
+        assert ds.attrs["eff_factor"] == 1.2
+        assert "1.2" in ds.attrs["eff_contour"]
+        np.testing.assert_allclose(ds.eff_radius, 1.2 * ds.vmax_radius)
+
+    def test_no_detection_parameters(self, shoot_pv):
+        ds = Eddies2D.from_pv(shoot_pv[0]).ds
+        assert not {"window_center", "window_fit", "min_radius"} & set(ds.attrs)
+
+    @pytest.mark.parametrize("params", [(None, None, None), (50, 120, 20)])
+    def test_netcdf_round_trip(self, shoot_pv, tmp_path, params):
+        eddies = Eddies2D.from_pv(shoot_pv[0], *params)
+        path = tmp_path / "eddies.nc"
+        eddies.ds.to_netcdf(path)
+        with xr.open_dataset(path) as ds:
+            new = Eddies2D.reconstruct(ds)
+        assert (new.window_center, new.window_fit, new.min_radius) == params
+        assert new.attrs["source"] == "plan vecteur"
+        assert new.attrs["eff_factor"] == 1.3
+        assert len(new.eddies) == 2
+        for e, n in zip(eddies.eddies, new.eddies):
+            np.testing.assert_allclose(n.x_eff, e.x_eff)
+            assert n.ro == pytest.approx(e.ro)
+            assert n.eddy_type == e.eddy_type
+
+    def test_fronts_ignored(self, tmp_path):
+        new = Eddies2D.from_pv(write(tmp_path, header(1, 1) + FRONT + EDDY))
+        assert len(new.eddies) == 1
+        assert new.eddies[0].eddy_type == "cyclone"
+
+    def test_fronts_only(self, tmp_path):
+        new = Eddies2D.from_pv(write(tmp_path, header(0, 1) + FRONT))
+        assert new.eddies == []
+        assert new.time == DATE
+
+    def test_no_date(self, tmp_path):
+        new = Eddies2D.from_pv(write(tmp_path, header(0, 0)))
+        assert new.eddies == []
+        assert new.time is None
+
+    def test_several_dates(self, tmp_path):
+        other = EDDY.replace("A00", "A01").replace("2024-01-31", "2024-02-01")
+        with pytest.raises(PVError, match="not all at the same date"):
+            Eddies2D.from_pv(write(tmp_path, header(2, 0) + EDDY + other))
+
+    def test_front_at_another_date(self, tmp_path):
+        """Only the eddies give the date"""
+        front = FRONT.replace("2024-01-31", "2024-02-01")
+        assert Eddies2D.from_pv(write(tmp_path, header(1, 1) + front + EDDY)).time == DATE
+
+
+class TestReadKm:
+    @pytest.mark.parametrize(
+        "value, expected", [("50 km", 50.0), ("50.0 km", 50.0), ("None km", None), (None, None), (12, 12.0)]
+    )
+    def test_read_km(self, value, expected):
+        ds = xr.Dataset(attrs={} if value is None else {"window_center": value})
+        assert _read_km(ds, "window_center") == expected
+
+
+class TestEvolEddies2DFromPV:
+    """EvolEddies2D.from_pv"""
+
+    def test_sorted(self, tmp_path):
+        paths = write_series(tmp_path)
+        evol = EvolEddies2D.from_pv(paths[::-1])
+        assert [e.time for e in evol.eddies] == [DATE + np.timedelta64(day, "D") for day in range(4)]
+        assert evol.dt == 86400
+
+    def test_ds(self, tmp_path):
+        ds = EvolEddies2D.from_pv(write_series(tmp_path), eff_factor=1.1).ds
+        assert ds.sizes["obs"] == 8
+        assert "pv_file" not in ds.attrs  # differs between the files
+        assert ds.attrs["eff_factor"] == 1.1
+        assert ds.attrs["source"] == "plan vecteur"
+
+    def test_track(self, tmp_path):
+        tracks = track_eddies(EvolEddies2D.from_pv(write_series(tmp_path)), 3)
+        ds = tracks.ds
+        assert ds.sizes["obs"] == 8
+        for lat in (33.3, 35.0):
+            ids = ds.track_id.values[np.isclose(ds.y_cen.values, lat)]
+            assert len(ids) == 4
+            assert len(set(ids)) == 1
+
+    def test_same_date(self, tmp_path):
+        paths = write_series(tmp_path, ndays=2)
+        with pytest.raises(PVError, match="PV files at the same date"):
+            EvolEddies2D.from_pv([paths[0], paths[1], paths[0]])
+
+    def test_no_date(self, tmp_path):
+        paths = write_series(tmp_path, ndays=2) + [write(tmp_path, header(0, 0), "empty.pv")]
+        with pytest.raises(PVError, match="empty.pv' has no date"):
+            EvolEddies2D.from_pv(paths)
