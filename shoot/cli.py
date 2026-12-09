@@ -222,6 +222,13 @@ def _add_tracking_args(parser, dates=True):
         default=6.5,
         type=float,
     )
+    group.add_argument(
+        "--prune",
+        help="write only the current state needed to update the tracking: the tracks that can "
+        "still be associated and their last max(nbackward, 5) eddies, the numbers of ended tracks "
+        "being reused. With --update, a pruned tracking file stays pruned without this option",
+        action="store_true",
+    )
     if dates:
         _add_date_range_args(group)
     return group
@@ -462,7 +469,8 @@ Input: netcdf file(s) with u and v, and optionally the SSH, with a time dimensio
 are opened as one dataset.
 
 With --update, only the last time step is detected and the new eddies are appended to the tracks
-of an existing tracking file.
+of an existing tracking file. With --prune, the output only holds the current state needed for
+the next update, so that its size stays bounded in operational runs.
 
 Output: a netcdf file with one observation (obs dimension) per eddy and per date and one entry
 (eddies dimension) per track, and a figure with --plot.
@@ -514,7 +522,7 @@ def _eddies_track(parser, args, logger, ds):
 
     # track
     logger.debug("Starting tracking")
-    tracks = strack.track_eddies(eddies, args.nbackward, C=args.drift_speed)
+    tracks = strack.track_eddies(eddies, args.nbackward, C=args.drift_speed, prune=args.prune)
     logger.info("tracking finished")
 
     # Save
@@ -549,9 +557,13 @@ def _eddies_update(parser, args, logger, ds):
 
     # load past tracks
     logger.debug("Loading already tracked file")
-    ds_track = xr.open_dataset(args.update[0])
-    # update
-    tracks_refresh = strack.update_tracks(ds_track, new_eddies, args.nbackward, C=args.drift_speed)
+    # loaded and closed, so that the output file can be the input one
+    with xr.open_dataset(args.update[0]) as ds_track:
+        ds_track = ds_track.load()
+    # update: a pruned file stays pruned, --prune prunes a file that was not
+    tracks_refresh = strack.update_tracks(
+        ds_track, new_eddies, args.nbackward, C=args.drift_speed, prune=True if args.prune else None
+    )
     logger.debug("Update the track finished")
 
     # Save
@@ -697,7 +709,7 @@ def _eddies_track_detected(parser, args, logger, dss):
 
     # track
     logger.debug("Starting tracking")
-    tracks = strack.track_eddies(eddies, args.nbackward, C=args.drift_speed)
+    tracks = strack.track_eddies(eddies, args.nbackward, C=args.drift_speed, prune=args.prune)
     logger.info("tracking finished")
 
     # Save

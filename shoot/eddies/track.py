@@ -683,7 +683,7 @@ class Tracks:
         self.track_step()
 
 
-def track_eddies(eddies, nback, C=6.5):
+def track_eddies(eddies, nback, C=6.5, prune=False):
     """Track eddies across time steps
 
     Parameters
@@ -697,6 +697,12 @@ def track_eddies(eddies, nback, C=6.5):
         and 1 or 2 days for numerical simulations.
     C : float, default 6.5
         Characteristic eddy drift speed (km/day).
+    prune : bool, default False
+        Keep only the current state needed to update the tracking with
+        :func:`update_tracks`: the alive tracks, which can still be
+        associated, and their last ``max(nback, 5)`` eddies. The numbers of
+        dead tracks are reused. Meant for operational runs, where the history
+        is not needed.
 
     Returns
     -------
@@ -708,33 +714,60 @@ def track_eddies(eddies, nback, C=6.5):
     >>> from shoot.eddies.track import track_eddies
     >>> tracks = track_eddies(evol_eddies, nback=10)  # doctest: +SKIP
     >>> tracks.to_netcdf("tracked.nc")  # doctest: +SKIP
+
+    Current state only, for daily updates:
+
+    >>> track_eddies(evol_eddies, nback=10, prune=True).to_netcdf("state.nc")  # doctest: +SKIP
     """
-    tracks = Tracks(eddies, nback, C=C)
+    tracks = Tracks(eddies, nback, C=C, prune=prune)
     tracks.tracking()
     return tracks
 
 
-def update_tracks(ds, new_eddies, nback, C=6.5):
+def update_tracks(ds, new_eddies, nback, C=6.5, prune=None):
     """Update tracking based on new eddies detection
 
     Parameters
     ----------
     ds : xarray.Dataset
-        Already tracked period.
+        Already tracked period, as written by :meth:`Tracks.to_netcdf`.
     new_eddies : Eddies2D
-        Detections at the new time step.
+        Detections at the new time step. They get their track numbers, so a
+        new detection is needed for each update.
     nback : int
         Number of backward time steps for eddy tracking.
         Typically around 10 days for satellite altimetry
         and 1 or 2 days for numerical simulations.
+        A pruned file cannot be updated with more backward time steps than it
+        was written with.
     C : float, default 6.5
         Characteristic eddy drift speed (km/day).
+    prune : bool, optional
+        Keep only the current state, see :func:`track_eddies`. By default, as
+        the tracking file (``pruned`` attribute), so that a pruned file stays
+        pruned from one update to the next.
 
     Returns
     -------
     Tracks
         Updated tracks object.
+
+    Example
+    -------
+    Daily update of a pruned tracking file:
+
+    >>> import xarray as xr
+    >>> from shoot.eddies.track import update_tracks
+    >>> with xr.open_dataset("state.nc") as ds:  # doctest: +SKIP
+    ...     tracks = update_tracks(ds.load(), new_eddies, nback=10)
+    >>> tracks.to_netcdf("state.nc")  # doctest: +SKIP
     """
-    tracks = Tracks.reconstruct(ds, nback, C=C)
+    if any(eddy.track_id is not None for eddy in new_eddies.eddies):
+        raise ValueError(
+            "The new eddies are already tracked: detect them again for each update of a tracking"
+        )
+    if prune is None:
+        prune = bool(int(ds.attrs.get("pruned", 0)))
+    tracks = Tracks.reconstruct(ds, nback, C=C, prune=prune)
     tracks.refresh(new_eddies)
     return tracks

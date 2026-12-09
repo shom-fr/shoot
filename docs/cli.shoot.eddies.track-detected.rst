@@ -16,6 +16,11 @@ must be the chronological order. The track numbers of the input files are reset.
 The ``--begin-date``, ``--end-date``, ``--max-ellipse-error`` and ``--without-ssh`` options are
 accepted but not used: select the files of the date range to track instead.
 
+With ``--prune``, the output file only holds the current state needed to update the tracking with
+:ref:`shoot eddies track --update <cli_shoot_eddies_track>`, see
+:ref:`cli_shoot_eddies_track_operational`. This initializes an operational chain from detection
+files already available.
+
 Outputs
 -------
 
@@ -31,6 +36,9 @@ Examples
 
     # Explicit chronological order
     shoot eddies track-detected $(ls detect_*.nc | sort) --drift-speed 4
+
+    # Current state only, to be updated every day with shoot eddies track --update
+    shoot eddies track-detected detect_2024-01-*.nc --nbackward 10 --prune --to-netcdf state.nc
 
 Options
 -------

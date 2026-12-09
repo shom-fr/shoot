@@ -201,6 +201,65 @@ Velocity Scale
     # Energetic western boundary
     tracks = track_eddies(eddies, nback=10, C=10)  # km/day
 
+Operational Tracking: Current State
+-----------------------------------
+
+In operational runs, a tracking is updated every day with the eddies detected at the new date,
+with :func:`~shoot.eddies.track.update_tracks`. The full tracking file keeps the whole history
+and grows every day. With ``prune=True``, only the **current state** needed to continue the
+tracking is kept:
+
+- the tracks that can still be continued, whose last eddy is at most ``nback - 1`` time steps
+  old: the others have ended and are removed;
+- for each of them, its last ``max(nback, 5)`` eddies, which hold the candidate parents of the
+  next time step and the eddies averaged by the association;
+- its start (``date_first_detection``, ``x_start``, ``y_start``, ``track_type``), kept even
+  when its first eddies are removed.
+
+The associations are unchanged: a pruned tracking updated every day gives the same tracks as a
+pruned tracking of the whole period, and the same as the full tracking for the running tracks.
+
+Initialization, then daily update:
+
+.. code-block:: python
+
+    import xarray as xr
+    from shoot.eddies.eddies2d import Eddies2D, EvolEddies2D
+    from shoot.eddies.track import track_eddies, update_tracks
+
+    # Once: track the last days and keep the current state only
+    eddies = EvolEddies2D.detect_eddies(ds_last_days, 50, 120, 5)
+    track_eddies(eddies, nback=10, prune=True).to_netcdf("state.nc")
+
+    # Every day: detect the eddies of the day and update the state
+    ds_day = ds_new.isel(time=-1)
+    new_eddies = Eddies2D.detect_eddies(
+        ds_day.ugos, ds_day.vgos, 50, window_fit=120, ssh=ds_day.adt, min_radius=5
+    )
+    with xr.open_dataset("state.nc") as ds_state:
+        tracks = update_tracks(ds_state.load(), new_eddies, nback=10)  # stays pruned
+    tracks.to_netcdf("state.nc")
+
+Points to know:
+
+- ``update_tracks`` keeps the file pruned or not by default (``pruned`` attribute). Pass
+  ``prune=True`` to turn a full tracking file into a state file.
+- The time step and ``nback`` are stored in the file (``tracking_dt`` and ``nbackward``
+  attributes), because the dates left in a pruned file are not regular. A pruned file cannot be
+  updated with a larger ``nback``: :meth:`~shoot.eddies.track.Tracks.reconstruct` raises a
+  ``ValueError``.
+- The parents of a time step are located by date, at most ``nback`` time steps of
+  ``tracking_dt`` before it. A missing date, or a date without eddy, which is not written in
+  the file, does not shift them.
+- A tracking can start from a single date: the time step is then set by the first update.
+- ``update_tracks`` sets the track numbers of ``new_eddies``: detect the eddies again for each
+  update. Passing eddies already used for an update raises a ``ValueError``.
+- New tracks reuse the smallest number not used by a running track. A number can therefore
+  designate successive tracks: use ``date_first_detection`` to tell them apart, and select the
+  variables of a track with ``ds.sel(eddies=track_id)``.
+
+The command line equivalent is described in :ref:`cli_shoot_eddies_track_operational`.
+
 Working with Tracks
 -------------------
 

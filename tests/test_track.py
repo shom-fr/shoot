@@ -8,7 +8,7 @@ import pytest
 import xarray as xr
 
 from shoot.eddies.eddies2d import Eddies2D, Eddy, EvolEddies2D
-from shoot.eddies.track import Track, Tracks, track_eddies
+from shoot.eddies.track import Track, Tracks, track_eddies, update_tracks
 
 
 class MockEddy:
@@ -551,3 +551,36 @@ class TestTimeStepWithoutEddy:
         steps, dts = tracks._parent_steps(len(tracks.times) - 1)
         assert [tracks.times[j] for j in steps] == [DAY0 + np.timedelta64(5, "D")]
         assert dts == [86400.0]
+
+
+class TestPublicFunctions:
+    """prune option of track_eddies and update_tracks"""
+
+    @pytest.mark.parametrize("prune", [False, True])
+    def test_track_eddies(self, prune):
+        eddies = EvolEddies2D([_synthetic_eddies(day) for day in range(10)])
+        ds = track_eddies(eddies, 2, prune=prune).ds
+        xr.testing.assert_identical(ds, _synthetic_tracks(10, prune=prune).ds)
+
+    @pytest.mark.parametrize("file_pruned", [False, True])
+    def test_update_tracks_follows_file(self, tmp_path, file_pruned):
+        """By default, an update keeps the file pruned or not"""
+        ds = _pruned_state(9, tmp_path, prune=file_pruned)
+        tracks = update_tracks(ds, _synthetic_eddies(9), 2)
+        assert tracks.prune_tracks == file_pruned
+        xr.testing.assert_identical(tracks.ds, _synthetic_tracks(10, prune=file_pruned).ds)
+
+    def test_update_tracks_prunes_full_file(self, tmp_path):
+        """prune=True prunes a file that was not"""
+        ds = _pruned_state(9, tmp_path, prune=False)
+        tracks = update_tracks(ds, _synthetic_eddies(9), 2, prune=True)
+        assert tracks.ds.attrs["pruned"] == 1
+        assert set(_track_names(tracks)) == {"A", "C", "D"}
+
+    def test_update_tracks_with_tracked_eddies(self, tmp_path):
+        """New eddies already used for an update give an explicit error"""
+        ds = _pruned_state(9, tmp_path)
+        new_eddies = _synthetic_eddies(9)
+        update_tracks(ds, new_eddies, 2)
+        with pytest.raises(ValueError, match="already tracked"):
+            update_tracks(ds, new_eddies, 2)
