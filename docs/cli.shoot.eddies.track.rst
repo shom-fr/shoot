@@ -94,6 +94,21 @@ tracks are already running:
     # Optional: keep the state of each day
     cp state.nc archive/state_${day}.nc
 
+``--update`` only detects the **last date** of the input file. With a file holding several dates,
+such as a yearly file, ``--end-date`` selects the date to add, and only this date is read:
+
+.. code-block:: bash
+
+    # Initialization on the first 10 days of the yearly file
+    shoot eddies track duacs_2024.nc -b 2024-01-01 -e 2024-01-10 --nbackward 10 \
+        --prune --to-netcdf state.nc
+
+    # Updates with the following days of the same file
+    for day in $(seq -w 11 31); do
+        shoot eddies track duacs_2024.nc -e 2024-01-${day} --update state.nc --nbackward 10 \
+            --to-netcdf state.nc
+    done
+
 Size of the tracking file on the Ionian Sea DUACS data of January 2024, with
 ``--nbackward 10`` and ``--min-radius 5``: the state file stops growing after about
 ``--nbackward`` days, whereas the full file grows every day.
