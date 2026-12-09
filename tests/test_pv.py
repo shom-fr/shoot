@@ -7,8 +7,11 @@ import numpy as np
 import pytest
 
 from shoot import ShootWarning
+from shoot.core.contours import contour_steps
+from shoot.dyn import OMEGA
 from shoot.eddies.eddies2d import Eddies2D, Eddy
-from shoot.pv import PVError, parse_pair, parse_pv, read_pv
+from shoot.geo import m2deg
+from shoot.pv import PVBlock, PVError, parse_pair, parse_pv, read_pv
 
 DATE = np.datetime64("2024-01-31T00:00")
 
@@ -266,3 +269,140 @@ class TestChecks:
         ).eddies[0]
         with pytest.raises(PVError, match="Cannot read Reference"):
             block.get_float("Reference")
+
+
+def circle_block(lon=5.0, lat=40.0, radius=30e3, npts=50, vmax=0.25, closed=True, **fields):
+    """Eddy block whose contour is a circle of `radius` meters"""
+    theta = np.linspace(0, 2 * np.pi, npts) if closed else np.linspace(0, 2 * np.pi, npts, endpoint=False)
+    points = np.array([lon + m2deg(radius * np.cos(theta), lat), lat + m2deg(radius * np.sin(theta))]).T
+    values = {
+        "Nom": "A00",
+        "Date": "2024-01-31/00:00",
+        "Centre(lon/lat)": f"{lon}/{lat}",
+        "Sens_de_rotation": "Cyclonique",
+        "Module_de_vitesse(m/s)": str(vmax),
+        "Longueur(km)": str(2 * radius / 1e3),
+        "Largeur(km)": str(2 * radius / 1e3),
+        "Orientation/E(deg)": "0.0",
+    }
+    values.update(fields)
+    return PVBlock(values, points, has_points=True)
+
+
+class TestEddyFromPV:
+    """Eddy.from_pv"""
+
+    def test_round_trip(self, shoot_pv):
+        path, eddies = shoot_pv
+        for block, eddy in zip(read_pv(path).eddies, eddies):
+            new = Eddy.from_pv(block)
+            assert new.time == DATE
+            assert new.eddy_type == eddy.eddy_type
+            assert new.lon == pytest.approx(eddy.lon, abs=1e-4)
+            assert new.lat == pytest.approx(eddy.lat, abs=1e-4)
+            assert new.vmax == pytest.approx(eddy.vmax, abs=5e-4)
+            assert new.ellipse.a == pytest.approx(eddy.ellipse.a, abs=0.025)
+            assert new.ellipse.b == pytest.approx(eddy.ellipse.b, abs=0.025)
+            assert new.ellipse.angle == pytest.approx(eddy.ellipse.angle, abs=0.05)
+            assert (new.ellipse.lon, new.ellipse.lat) == (new.lon, new.lat)
+            assert new.radius == pytest.approx(new.ellipse.radius)
+            assert new.length == pytest.approx(new.ellipse.length)
+
+    def test_contour_unchanged(self, shoot_pv):
+        """A closed contour of npts points written by to_pv is not modified by the resampling"""
+        for block in read_pv(shoot_pv[0]).eddies:
+            new = Eddy.from_pv(block)
+            np.testing.assert_allclose(new.x_vmax, block.lon, atol=1e-10)
+            np.testing.assert_allclose(new.y_vmax, block.lat, atol=1e-10)
+
+    def test_pv_round_trip(self, shoot_pv, tmp_path):
+        """to_pv -> from_pv -> to_pv gives the same file"""
+        path = shoot_pv[0]
+        eddies = [Eddy.from_pv(block) for block in read_pv(path).eddies]
+        path2 = tmp_path / "again.pv"
+        Eddies2D(DATE, eddies, 50, 120, 20).to_pv(path2, name_pv="TEST")
+        assert path2.read_text() == path.read_text()
+
+    def test_not_tracked(self, shoot_pv):
+        new = Eddy.from_pv(read_pv(shoot_pv[0]).eddies[0])
+        assert new.track_id is None
+        assert new.is_parent is False
+        assert (new.i, new.j) == (-1, -1)
+        assert not hasattr(new, "acoustic_impact")
+
+    def test_circle(self):
+        """vmax_radius, vmax_length and ro of a circle"""
+        lat, radius, vmax = 40.0, 30e3, 0.25
+        new = Eddy.from_pv(circle_block(lat=lat, radius=radius, vmax=vmax, npts=200))
+        assert new.vmax_radius == pytest.approx(radius, rel=1e-3)
+        # Length as at the detection (contour_steps), close to the perimeter
+        assert new.vmax_length == pytest.approx(contour_steps(new.x_vmax, new.y_vmax)[2])
+        assert new.vmax_length == pytest.approx(2 * np.pi * radius, rel=0.03)
+        f = 2 * OMEGA * np.sin(np.deg2rad(lat))
+        assert new.ro == pytest.approx(vmax / (f * radius), rel=1e-3)
+        assert len(new.x_vmax) == 50
+
+    def test_southern_hemisphere(self):
+        new = Eddy.from_pv(circle_block(lat=-40.0))
+        assert new.ro < 0
+
+    @pytest.mark.parametrize("npts", [30, 80])
+    def test_npts(self, npts):
+        new = Eddy.from_pv(circle_block(), npts=npts)
+        assert len(new.x_vmax) == len(new.y_vmax) == len(new.x_eff) == len(new.y_eff) == npts
+
+    def test_close_contour(self):
+        new = Eddy.from_pv(circle_block(npts=40, closed=False))
+        assert (new.x_vmax[0], new.y_vmax[0]) == pytest.approx((new.x_vmax[-1], new.y_vmax[-1]))
+        assert new.vmax_radius == pytest.approx(30e3, rel=1e-3)
+
+    def test_eff_factor_one(self):
+        new = Eddy.from_pv(circle_block(), eff_factor=1)
+        np.testing.assert_allclose(new.x_eff, new.x_vmax)
+        np.testing.assert_allclose(new.y_eff, new.y_vmax)
+        assert new.eff_radius == pytest.approx(new.vmax_radius)
+        assert new.eff_length == pytest.approx(new.vmax_length)
+
+    @pytest.mark.parametrize("lat", [5.0, 40.0, 70.0])
+    def test_eff_factor_default(self, lat):
+        """Default dilation of 1.3 around the center, exact in meters at all latitudes"""
+        new = Eddy.from_pv(circle_block(lat=lat, npts=200))
+        assert new.eff_radius == pytest.approx(1.3 * new.vmax_radius)
+        assert new.eff_radius == pytest.approx(1.3 * 30e3, rel=1e-3)
+        assert new.eff_length == pytest.approx(1.3 * new.vmax_length)
+        assert (new.x_eff[0], new.y_eff[0]) == pytest.approx((new.x_eff[-1], new.y_eff[-1]))
+        np.testing.assert_allclose(new.x_eff - new.lon, 1.3 * (new.x_vmax - new.lon), atol=1e-12)
+        np.testing.assert_allclose(new.y_eff - new.lat, 1.3 * (new.y_vmax - new.lat), atol=1e-12)
+
+    def test_eff_contour_contains_vmax_contour(self):
+        new = Eddy.from_pv(circle_block())
+        assert new.contains_points(new.x_vmax, new.y_vmax).all()
+
+    @pytest.mark.parametrize("missing", ["Longueur(km)", "Largeur(km)", "Orientation/E(deg)"])
+    def test_ellipse_fitted(self, missing):
+        new = Eddy.from_pv(circle_block(**{missing: None}))
+        assert (new.ellipse.lon, new.ellipse.lat) == (new.lon, new.lat)
+        assert new.ellipse.radius == pytest.approx(30.0, rel=0.02)
+
+    def test_no_vmax(self):
+        new = Eddy.from_pv(circle_block(**{"Module_de_vitesse(m/s)": None}))
+        assert np.isnan(new.vmax)
+        assert np.isnan(new.ro)
+
+    def test_invalid_block(self):
+        with pytest.raises(PVError, match="Missing field"):
+            Eddy.from_pv(circle_block(**{"Date": None}))
+
+    def test_too_few_points(self):
+        block = PVBlock(circle_block().fields, [[5.0, 40.0], [5.1, 40.0], [5.0, 40.0]], has_points=True)
+        with pytest.raises(PVError, match="Less than 3 distinct points"):
+            Eddy.from_pv(block)
+
+    def test_triangle(self):
+        block = PVBlock(circle_block().fields, [[5.0, 40.0], [5.1, 40.0], [5.05, 40.1]], has_points=True)
+        assert len(Eddy.from_pv(block).x_vmax) == 50
+
+    @pytest.mark.parametrize("eff_factor", [0, -1])
+    def test_bad_eff_factor(self, eff_factor):
+        with pytest.raises(ValueError, match="eff_factor must be positive"):
+            Eddy.from_pv(circle_block(), eff_factor=eff_factor)

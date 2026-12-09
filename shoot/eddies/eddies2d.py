@@ -623,6 +623,16 @@ class GriddedEddy2D:
         return out
 
 
+def _mean_distance(lons, lats, lon_center, lat_center):
+    """Mean distance in meters of the points of a closed contour to a center
+
+    The last point, equal to the first one, is not counted twice.
+    """
+    xdist = sgeo.deg2m(lons[:-1] - lon_center, lat_center)
+    ydist = sgeo.deg2m(lats[:-1] - lat_center)
+    return float(np.mean(np.sqrt(xdist**2 + ydist**2)))
+
+
 class Eddy:
     """Lightweight eddy representation reconstructed from saved data
 
@@ -724,6 +734,123 @@ class Eddy:
             if name in ds:
                 setattr(eddy, name, float(ds[name].values))
         return eddy
+
+    @classmethod
+    def from_pv(cls, block, eff_factor=1.3, npts=50):
+        """Reconstruct an eddy from a block of a "plan vecteur" (PV) file
+
+        A PV block contains the maximum velocity contour, the center, the
+        ellipse, the maximum velocity and the rotation of the eddy
+        (see :mod:`shoot.pv`). The other attributes are deduced from them:
+
+        - the maximum velocity contour is closed and resampled to `npts`
+          points with :func:`shoot.core.contours.smooth_contour`. A contour of
+          `npts` points written by :meth:`Eddies2D.to_pv` is unchanged;
+        - ``vmax_radius`` is the mean distance of the contour to the center,
+          ``vmax_length`` the length of the contour, and
+          ``ro = vmax / (f vmax_radius)``. They are approximations: at the
+          detection, they are computed on the raw contour, around the grid
+          point of the center (a few % of difference);
+        - the boundary contour is not in a PV file: it is the maximum velocity
+          contour scaled by `eff_factor` around the center, and ``eff_radius``
+          and ``eff_length`` are computed on it;
+        - the ellipse is centered on the eddy center, with the axes
+          (``Longueur(km)``, ``Largeur(km)``) and the orientation of the block.
+          If one of them is missing, the ellipse is fitted on the contour;
+        - the maximum velocity is NaN if missing, and so is the Rossby number;
+        - the eddy is not tracked (``track_id = None``) and the grid indices
+          ``i`` and ``j`` are unknown (-1).
+
+        The ``Tendance`` in the PV is not read.
+
+        Parameters
+        ----------
+        block : shoot.pv.PVBlock
+            Eddy block, as in :attr:`shoot.pv.PV.eddies`.
+        eff_factor : float, default 1.3
+            Scaling factor of the boundary contour with respect to the maximum
+            velocity contour. 1 gives the same contour.
+        npts : int, default 50
+            Number of points of the contours.
+
+        Returns
+        -------
+        Eddy
+
+        Raises
+        ------
+        shoot.pv.PVError
+            If the block is not a valid eddy, or if its contour has less than
+            three distinct points.
+        """
+        from .. import pv as spv  # shoot.pv imports shoot, which imports this module
+
+        block.check_eddy()
+        if eff_factor <= 0:
+            raise ValueError(f"eff_factor must be positive: {eff_factor}")
+        lon, lat = block.center
+
+        # Maximum velocity contour
+        x, y = block.lon, block.lat
+        if x[0] != x[-1] or y[0] != y[-1]:
+            x, y = np.append(x, x[0]), np.append(y, y[0])
+        if len(np.unique(block.points, axis=0)) < 3:
+            raise spv.PVError(f"Less than 3 distinct points in the contour of eddy {block.where}")
+        try:
+            x_vmax, y_vmax = ccontours.smooth_contour(x, y, npts=npts)
+        except ValueError as e:
+            raise spv.PVError(f"Cannot resample the contour of eddy {block.where}: {e}") from None
+        vmax_radius = _mean_distance(x_vmax, y_vmax, lon, lat)
+        vmax_length = ccontours.contour_steps(x_vmax, y_vmax)[2]
+
+        # Boundary contour
+        x_eff = lon + eff_factor * (x_vmax - lon)
+        y_eff = lat + eff_factor * (y_vmax - lat)
+        eff_radius = _mean_distance(x_eff, y_eff, lon, lat)
+        eff_length = ccontours.contour_steps(x_eff, y_eff)[2]
+
+        # Ellipse
+        axes = [block.get_float(key) for key in ("Longueur(km)", "Largeur(km)", "Orientation/E(deg)")]
+        if None in axes:
+            fitted = Ellipse.from_coords(x_vmax, y_vmax)
+            a, b, angle = fitted.a, fitted.b, fitted.angle
+        else:
+            a, b, angle = axes[0] / 2, axes[1] / 2, axes[2]
+        ellipse = Ellipse.reconstruct(lon, lat, a, b, angle)
+
+        # Rossby number
+        vmax = block.get_float("Module_de_vitesse(m/s)")
+        vmax = np.nan if vmax is None else vmax
+        f = 2 * sdyn.OMEGA * np.sin(np.deg2rad(lat))
+        ro = vmax / (f * vmax_radius)
+
+        return cls(
+            block.date,
+            lon,
+            lat,
+            -1,
+            -1,
+            ro,
+            block.eddy_type,
+            None,
+            False,
+            ellipse.radius,
+            ellipse.length,
+            eff_radius,
+            eff_length,
+            vmax_radius,
+            vmax_length,
+            vmax,
+            x_eff,
+            y_eff,
+            x_vmax,
+            y_vmax,
+            lon,
+            lat,
+            a,
+            b,
+            angle,
+        )
 
     def contains_points(self, lons, lats):
         points = np.array([lons, lats]).T
