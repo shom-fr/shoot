@@ -352,22 +352,23 @@ class TestPrune:
     @pytest.mark.parametrize("nback, nkeep", [(2, 5), (8, 8)])
     def test_last_eddies_kept(self, nback, nkeep):
         """The alive tracks keep their last max(nback, 5) eddies"""
-        full = _synthetic_tracks(10, nback=nback).track_eddies
-        pruned = _synthetic_tracks(10, nback=nback, prune=True).track_eddies
-        assert set(pruned) <= set(full)
-        for number, track in pruned.items():
-            assert len(track.eddies) == min(nkeep, len(full[number].eddies))
+        full = _synthetic_tracks(10, nback=nback)
+        pruned = _synthetic_tracks(10, nback=nback, prune=True)
+        full_numbers = {name: number for name, (number, _) in _track_names(full).items()}
+        for name, (number, _) in _track_names(pruned).items():
+            track = pruned.track_eddies[number]
+            full_track = full.track_eddies[full_numbers[name]]
+            assert len(track.eddies) == min(nkeep, len(full_track.eddies))
             positions = [(eddy.lon, eddy.lat) for eddy in track.eddies]
-            assert positions == [(eddy.lon, eddy.lat) for eddy in full[number].eddies[-nkeep:]]
-            assert track.times == full[number].times[-nkeep:]
+            assert positions == [(eddy.lon, eddy.lat) for eddy in full_track.eddies[-nkeep:]]
+            assert track.times == full_track.times[-nkeep:]
 
     def test_same_associations(self):
         """Pruning does not change the associations"""
         full = _track_names(_synthetic_tracks(10))
         pruned = _track_names(_synthetic_tracks(10, prune=True))
         assert set(pruned) == {"A", "C", "D"}
-        for name, (number, days) in pruned.items():
-            assert full[name][0] == number
+        for name, (_, days) in pruned.items():  # numbers are reused when pruning
             assert full[name][1][-len(days) :] == days
 
     def test_parent_window_kept(self):
@@ -379,16 +380,18 @@ class TestPrune:
 
     def test_ds(self):
         """The pruned file holds the alive tracks, their kept eddies and their start"""
-        ds_full = _synthetic_tracks(10).ds
+        full = _synthetic_tracks(10)
+        ds_full = full.ds
+        full_numbers = {name: number for name, (number, _) in _track_names(full).items()}
         tracks = _synthetic_tracks(10, prune=True)
         ds = tracks.ds
         np.testing.assert_array_equal(ds.eddies.values, sorted(tracks.track_eddies))
         assert ds.sizes["obs"] == sum(len(track.eddies) for track in tracks.track_eddies.values())
-        for number in ds.eddies.values:
+        for name, (number, _) in _track_names(tracks).items():
             obs = ds.time.values[ds.track_id.values == number]
             np.testing.assert_array_equal(np.sort(obs), tracks.track_eddies[number].times)
-            for name in TRACK_INFO + ["date_last_detection", "x_end", "y_end"]:
-                assert ds[name].sel(eddies=number).values == ds_full[name].sel(eddies=number).values
+            for var in TRACK_INFO + ["date_last_detection", "x_end", "y_end"]:
+                assert ds[var].sel(eddies=number).values == ds_full[var].sel(eddies=full_numbers[name]).values
 
     def test_ds_without_prune_unchanged(self):
         """Without pruning, all the tracks and eddies are written"""
@@ -405,3 +408,53 @@ class TestPrune:
             tracks = Tracks.reconstruct(ds.load(), nback=2, prune=True)
         tracks.refresh(_synthetic_eddies(9))
         xr.testing.assert_identical(tracks.ds, _synthetic_tracks(10, prune=True).ds)
+
+
+def _pruned_state(ndays, tmp_path):
+    """Pruned tracking file of the first ndays days, read back"""
+    path = tmp_path / f"state_{ndays}.nc"
+    _synthetic_tracks(ndays, prune=True).ds.to_netcdf(path)
+    with xr.open_dataset(path) as ds:
+        return ds.load()
+
+
+class TestTrackNumbers:
+    """Numbers of the new tracks"""
+
+    def test_dead_number_reused_when_pruning(self):
+        """D, created at day 5 after the death of B (number 1), takes number 1"""
+        names = _track_names(_synthetic_tracks(10, prune=True))
+        assert {name: number for name, (number, _) in names.items()} == {"A": 0, "C": 2, "D": 1}
+
+    def test_no_reuse_without_pruning(self):
+        names = _track_names(_synthetic_tracks(10))
+        assert {name: number for name, (number, _) in names.items()} == {"A": 0, "B": 1, "C": 2, "D": 3}
+
+    def test_next_number_after_reconstruct(self, tmp_path):
+        """The next number follows the largest one, not the number of tracks"""
+        ds = _pruned_state(5, tmp_path)  # alive tracks 0 (A) and 2 (C)
+        np.testing.assert_array_equal(ds.eddies.values, [0, 2])
+        assert Tracks.reconstruct(ds, nback=2).nb_tracks == 3
+        assert Tracks.reconstruct(ds, nback=2, prune=True).nb_tracks == 3
+
+    @pytest.mark.parametrize("prune, number", [(True, 1), (False, 3)])
+    def test_new_track_when_updating_pruned_file(self, tmp_path, prune, number):
+        """A track created by an update does not replace an alive track"""
+        tracks = Tracks.reconstruct(_pruned_state(5, tmp_path), nback=2, prune=prune)
+        tracks.refresh(_synthetic_eddies(5))
+        names = _track_names(tracks)
+        assert names["C"] == (2, [0, 1, 3, 4, 5])
+        assert names["D"] == (number, [5])
+
+    @pytest.mark.parametrize("start", [2, 4, 5, 7])
+    def test_daily_updates_equal_continuous_pruning(self, tmp_path, start):
+        """Pruned tracking then daily updates of the pruned file give the same file"""
+        ds = _pruned_state(start, tmp_path)
+        for day in range(start, 10):
+            tracks = Tracks.reconstruct(ds, nback=2, prune=True)
+            tracks.refresh(_synthetic_eddies(day))
+            path = tmp_path / f"update_{day}.nc"
+            tracks.ds.to_netcdf(path)
+            with xr.open_dataset(path) as ds_day:
+                ds = ds_day.load()
+        xr.testing.assert_identical(ds, _synthetic_tracks(10, prune=True).ds)

@@ -488,7 +488,7 @@ class Tracks:
         for i in np.unique(ds.track_id):
             tmp = ds.where(ds.track_id == i, drop=True)  # select eddies belonging to track i
             trace_times = list(tmp.time.values)
-            trace_number = i
+            trace_number = int(i)
             trace_eddies = []
             for j in range(len(tmp.obs)):
                 trace_eddies.append(seddies.Eddy.reconstruct(tmp.isel(obs=j), track=True))
@@ -498,7 +498,7 @@ class Tracks:
                 info = ds.sel(eddies=i)
             else:  # former files: track numbers are the positions along eddies
                 info = ds.isel(eddies=int(i))
-            track_eddies[i] = Track.reconstruct(
+            track_eddies[int(i)] = Track.reconstruct(
                 trace_eddies,
                 trace_times,
                 trace_number,
@@ -512,13 +512,15 @@ class Tracks:
             )
         my_tracks = cls(eddies, nback, C, prune=prune)
         my_tracks.track_eddies = track_eddies
-        my_tracks.nb_tracks = len(track_eddies)
+        # Next track number: the numbers are not contiguous once dead tracks are removed
+        my_tracks.nb_tracks = max(track_eddies) + 1 if track_eddies else 0
         return my_tracks
 
     @property
     def ds(self):
         ds = None
-        for nb_track in self.track_eddies:
+        # Sorted by number, as read back: numbers are reused in creation order when pruning
+        for nb_track in sorted(self.track_eddies):
             track = self.track_eddies[nb_track]
             if ds is None:
                 ds = track.ds
@@ -551,38 +553,25 @@ class Tracks:
             eddy.track_id = i  # update eddy track number
             self.nb_tracks += 1
 
-    def track_steps(self):
-        logger.info("Processing tracking steps")
-        for i in range(1, len(self.times)):  # compute tracking on all following time steps
-            t = self.times[i]
-            logger.debug("Tracking time step: %s", t)
-            new_eddies = self.eddies.eddies[i].eddies
-            self.update_multi(
-                [self.eddies.eddies[i - k].eddies for k in range(1, min(i, self.nback) + 1)],
-                new_eddies,
-                [self._dt * k for k in range(1, min(i, self.nback) + 1)],
-            )
-            for eddy in new_eddies:
-                if eddy.track_id is None:  # Create a new track
-                    self.track_eddies[self.nb_tracks] = Track(
-                        eddy, t, self.nb_tracks, self._dt, self._Tc, self._C
-                    )
-                    eddy.track_id = self.nb_tracks  # update eddy track number
-                    self.nb_tracks += 1
+    def _new_track_number(self):
+        """Number of a new track
 
-                else:  ## append to existing track
-                    self.track_eddies[eddy.track_id].update(eddy, t)
-            if self.prune_tracks:
-                self.prune(i)
+        When pruning, the smallest number not used by an alive track, so that the
+        numbers do not grow forever: the numbers of dead tracks are reused.
+        Otherwise, the next number, so that a number identifies a single track
+        over the whole history.
+        """
+        if self.prune_tracks:
+            number = 0
+            while number in self.track_eddies:
+                number += 1
+            return number
+        return self.nb_tracks
 
-    def track_step(self):
-        """
-        Track only for the last eddies.
-        Supposes the job has been done before for others.
-        Useful for update concerns.
-        """
-        i = len(self.times) - 1
+    def _track_step(self, i):
+        """Associate the eddies of time step i, then create or extend their tracks"""
         t = self.times[i]
+        logger.debug("Tracking time step: %s", t)
         new_eddies = self.eddies.eddies[i].eddies
         self.update_multi(
             [self.eddies.eddies[i - k].eddies for k in range(1, min(i, self.nback) + 1)],
@@ -591,16 +580,28 @@ class Tracks:
         )
         for eddy in new_eddies:
             if eddy.track_id is None:  # Create a new track
-                self.track_eddies[self.nb_tracks] = Track(
-                    eddy, t, self.nb_tracks, self._dt, self._Tc, self._C
-                )
-                eddy.track_id = self.nb_tracks  # update eddy track number
-                self.nb_tracks += 1
+                number = self._new_track_number()
+                self.track_eddies[number] = Track(eddy, t, number, self._dt, self._Tc, self._C)
+                eddy.track_id = number  # update eddy track number
+                self.nb_tracks = max(self.nb_tracks, number + 1)
 
             else:  ## append to existing track
                 self.track_eddies[eddy.track_id].update(eddy, t)
         if self.prune_tracks:
             self.prune(i)
+
+    def track_steps(self):
+        logger.info("Processing tracking steps")
+        for i in range(1, len(self.times)):  # compute tracking on all following time steps
+            self._track_step(i)
+
+    def track_step(self):
+        """
+        Track only for the last eddies.
+        Supposes the job has been done before for others.
+        Useful for update concerns.
+        """
+        self._track_step(len(self.times) - 1)
 
     def tracking(self):
         """compute the eddy tracking"""
