@@ -73,6 +73,56 @@ EDDY_DIAG_ATTRS = {
 #: Global attributes that describe eddies read from a PV file (:meth:`Eddies2D.from_pv`)
 PV_ATTRS = ("source", "pv_file", "eff_factor", "eff_contour")
 
+#: Acoustic impact read from the class ``Tendance`` of a PV file: the center of the class
+PV_TENDANCE_IMPACT = {1: 0.5, 2: 1.5, 3: 2.5}
+
+
+def impact_to_tendance(impact):
+    """Class of an acoustic impact, written as ``Tendance`` in a PV file
+
+    Parameters
+    ----------
+    impact : float or None
+
+    Returns
+    -------
+    int or str
+        1 if the impact is < 1 (low impact), 2 if it is in [1, 2[ (impact),
+        3 if it is >= 2 (high impact), ``"-"`` if it is None or NaN.
+    """
+    if impact is None or not np.isfinite(impact):
+        return "-"
+    return 1 if impact < 1 else 2 if impact < 2 else 3
+
+
+def tendance_to_impact(tendance):
+    """Acoustic impact from the class ``Tendance`` of a PV file
+
+    Parameters
+    ----------
+    tendance : str or None
+        Value of ``Tendance``: 1, 2 or 3, None if missing.
+
+    Returns
+    -------
+    float or None
+        Center of the class (:data:`PV_TENDANCE_IMPACT`): 0.5, 1.5 or 2.5,
+        None if missing.
+
+    Raises
+    ------
+    ValueError
+        If the value is not a class.
+    """
+    if tendance is None:
+        return
+    try:
+        return PV_TENDANCE_IMPACT[int(tendance)]
+    except (ValueError, KeyError):
+        raise ValueError(
+            f"Unknown Tendance {tendance!r}: expected one of {', '.join(map(str, PV_TENDANCE_IMPACT))}"
+        ) from None
+
 
 def _read_km(ds, name):
     """Read a global attribute such as ``"50 km"`` as a float, None if absent or unknown"""
@@ -584,10 +634,7 @@ class GriddedEddy2D:
         return out
 
     def lignes(self, nb_eddy, date):
-        if hasattr(self, 'acoustic_impact'):
-            tendance = 2 if self.acoustic_impact < 1 else 3
-        else:
-            tendance = '-'
+        tendance = impact_to_tendance(getattr(self, "acoustic_impact", None))
         "provide the expected lignes for plan vecteur format"
         lignes_tmp = [
             f"{'Nom':<38}{f'A{nb_eddy:02d}':<3}\n",
@@ -776,7 +823,10 @@ class Eddy:
         - the eddy is not tracked (``track_id = None``) and the grid indices
           ``i`` and ``j`` are unknown (-1).
 
-        The ``Tendance`` in the PV is not read.
+        The acoustic impact is not in a PV file, only its class ``Tendance``:
+        ``acoustic_impact`` is the center of the class (1 -> 0.5, 2 -> 1.5,
+        3 -> 2.5, see :func:`impact_to_tendance`), and is not set if the class is
+        missing (``-``) or unknown (with a warning).
 
         Parameters
         ----------
@@ -799,6 +849,7 @@ class Eddy:
             three distinct points.
         """
         from .. import pv as spv  # shoot.pv imports shoot, which imports this module
+        from .. import shoot_warn
 
         block.check_eddy()
         if eff_factor <= 0:
@@ -839,7 +890,7 @@ class Eddy:
         f = 2 * sdyn.OMEGA * np.sin(np.deg2rad(lat))
         ro = vmax / (f * vmax_radius)
 
-        return cls(
+        eddy = cls(
             block.date.astype("M8[ns]"),
             lon,
             lat,
@@ -866,6 +917,20 @@ class Eddy:
             b,
             angle,
         )
+
+        # Acoustic impact from its class
+        try:
+            impact = tendance_to_impact(block.get("Tendance"))
+        except ValueError:
+            shoot_warn(
+                f"Unknown Tendance {block.get('Tendance')!r} in eddy {block.where}, expected "
+                f"{', '.join(map(str, PV_TENDANCE_IMPACT))}: no acoustic impact",
+                stacklevel=3,
+            )
+            impact = None
+        if impact is not None:
+            eddy.acoustic_impact = impact
+        return eddy
 
     def contains_points(self, lons, lats):
         points = np.array([lons, lats]).T
@@ -904,10 +969,7 @@ class Eddy:
         return out
 
     def lignes(self, nb_eddy, date):
-        if hasattr(self, 'acoustic_impact'):
-            tendance = 2 if self.acoustic_impact < 1 else 3
-        else:
-            tendance = '-'
+        tendance = impact_to_tendance(getattr(self, "acoustic_impact", None))
         "provide the expected lignes for plan vecteur format"
         lignes_tmp = [
             f"{'Nom':<38}{f'A{nb_eddy:02d}':<3}\n",

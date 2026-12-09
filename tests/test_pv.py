@@ -10,7 +10,14 @@ import xarray as xr
 from shoot import ShootWarning
 from shoot.core.contours import contour_steps
 from shoot.dyn import OMEGA
-from shoot.eddies.eddies2d import Eddies2D, Eddy, EvolEddies2D, _read_km
+from shoot.eddies.eddies2d import (
+    Eddies2D,
+    Eddy,
+    EvolEddies2D,
+    _read_km,
+    impact_to_tendance,
+    tendance_to_impact,
+)
 from shoot.eddies.track import track_eddies
 from shoot.geo import m2deg
 from shoot.pv import PVBlock, PVError, parse_pair, parse_pv, read_pv
@@ -542,3 +549,57 @@ class TestEvolEddies2DFromPV:
         paths = write_series(tmp_path, ndays=2) + [write(tmp_path, header(0, 0), "empty.pv")]
         with pytest.raises(PVError, match="empty.pv' has no date"):
             EvolEddies2D.from_pv(paths)
+
+
+class TestTendance:
+    """Acoustic impact written as its class Tendance in a PV file, and read back"""
+
+    @pytest.mark.parametrize(
+        "impact, tendance",
+        [(0.2, 1), (0.99, 1), (1.0, 2), (1.99, 2), (2.0, 3), (5.0, 3), (np.nan, "-"), (None, "-")],
+    )
+    def test_impact_to_tendance(self, impact, tendance):
+        assert impact_to_tendance(impact) == tendance
+
+    @pytest.mark.parametrize("tendance, impact", [("1", 0.5), ("2", 1.5), ("3", 2.5), (None, None)])
+    def test_tendance_to_impact(self, tendance, impact):
+        assert tendance_to_impact(tendance) == impact
+
+    @pytest.mark.parametrize("tendance", ["0", "4", "2.5", "x"])
+    def test_unknown_tendance(self, tendance):
+        with pytest.raises(ValueError, match="Unknown Tendance"):
+            tendance_to_impact(tendance)
+
+    def test_round_trip(self, tmp_path):
+        """The class is kept through to_pv -> from_pv -> to_pv"""
+        impacts = [0.3, 1.4, 2.7]
+        eddies = [make_eddy(14.5 + i, 33.3, 0.3, "anticyclone") for i in range(3)]
+        for eddy, impact in zip(eddies, impacts):
+            eddy.acoustic_impact = impact
+        path = tmp_path / "impact.pv"
+        Eddies2D(DATE, eddies, None, None, None).to_pv(path)
+        assert [block.get("Tendance") for block in read_pv(path).eddies] == ["1", "2", "3"]
+
+        new = Eddies2D.from_pv(path)
+        assert [e.acoustic_impact for e in new.eddies] == [0.5, 1.5, 2.5]
+        np.testing.assert_array_equal(new.ds.acoustic_impact, [0.5, 1.5, 2.5])
+        path2 = tmp_path / "again.pv"
+        new.to_pv(path2)
+        assert path2.read_text() == path.read_text()
+
+    def test_missing(self, tmp_path):
+        eddies = [make_eddy(14.5, 33.3, 0.3, "anticyclone"), make_eddy(18.0, 35.0, 0.2, "cyclone")]
+        eddies[0].acoustic_impact = 1.2
+        eddies[1].acoustic_impact = np.nan
+        path = tmp_path / "missing.pv"
+        Eddies2D(DATE, eddies, None, None, None).to_pv(path)
+        new = Eddies2D.from_pv(path)
+        assert new.eddies[0].acoustic_impact == 1.5
+        assert not hasattr(new.eddies[1], "acoustic_impact")
+        assert "acoustic_impact" not in new.ds  # not all the eddies have it
+
+    def test_unknown_in_file(self, tmp_path):
+        text = EDDY.replace("Sens_de_rotation", "Tendance   7\nSens_de_rotation")
+        with pytest.warns(ShootWarning, match="Unknown Tendance '7' in eddy block 'A00'"):
+            new = Eddies2D.from_pv(write(tmp_path, header(1, 0) + text))
+        assert not hasattr(new.eddies[0], "acoustic_impact")
