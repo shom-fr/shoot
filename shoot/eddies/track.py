@@ -282,6 +282,11 @@ class Track:
     of associated :class:`~shoot.eddies.eddies2d.GriddedEddy2D` objects
     and their corresponding times.
 
+    The global information of the track (date of first detection, start
+    position and type) is taken from the first eddy given, which starts the
+    track. Use :meth:`reconstruct` to give it explicitly when the first
+    eddies of the track are not available.
+
     Parameters
     ----------
     eddy : GriddedEddy2D or list
@@ -296,6 +301,15 @@ class Track:
         Characteristic time scale for tracking in seconds.
     C : float, default 6.5
         Characteristic eddy drift speed (km/day).
+
+    Attributes
+    ----------
+    time_first : numpy.datetime64
+        Date of the first detection of the track.
+    lon_start, lat_start : float
+        Position of the first eddy of the track.
+    track_type : str
+        Type of the first eddy of the track.
     """
 
     def __init__(
@@ -314,10 +328,49 @@ class Track:
         self._dt = dt
         self._Tc = Tc
         self._C = C
+        # Global information of the track, from the eddy that starts it
+        self.time_first = self.times[0]
+        self.lon_start = self.eddies[0].lon
+        self.lat_start = self.eddies[0].lat
+        self.track_type = self.eddies[0].eddy_type
 
     @classmethod
-    def reconstruct(cls, eddies, times, number, dt, Tc, C=6.5):
-        return cls(eddies, times, number, dt, Tc, C)
+    def reconstruct(
+        cls, eddies, times, number, dt, Tc, C=6.5, *, time_first, lon_start, lat_start, track_type
+    ):
+        """Reconstruct a track from its last eddies and its global information
+
+        Parameters
+        ----------
+        eddies : list
+            Eddies of the track, possibly without the first ones.
+        times : list
+            Times of these eddies.
+        number : int
+            Unique track identifier.
+        dt : float
+            Time step between detections in seconds.
+        Tc : float
+            Characteristic time scale for tracking in seconds.
+        C : float, default 6.5
+            Characteristic eddy drift speed (km/day).
+        time_first : numpy.datetime64
+            Date of the first detection of the track.
+        lon_start, lat_start : float
+            Position of the first eddy of the track.
+        track_type : str
+            Type of the first eddy of the track.
+
+        Returns
+        -------
+        Track
+        """
+        track = cls(eddies, times, number, dt, Tc, C)
+        track.time_first = time_first
+        track.lon_start = lon_start
+        track.lat_start = lat_start
+        track.track_type = track_type
+        return track
 
     def update(self, eddy, time):
         self.eddies.append(eddy)
@@ -327,19 +380,21 @@ class Track:
     def ds(self):
         return xr.Dataset(
             {
-                "date_first_detection": (("eddies"), [self.times[0]]),
+                "date_first_detection": (("eddies"), [self.time_first]),
                 "date_last_detection": (("eddies"), [self.times[-1]]),
                 "life_time": (
                     ("eddies"),
-                    [(self.times[-1] - self.times[0]) / np.timedelta64(1, "D")],
+                    [(self.times[-1] - self.time_first) / np.timedelta64(1, "D")],
                     {"long_name": "Track life time", "units": "day"},
                 ),
-                "x_start": (("eddies"), [self.eddies[0].lon], {"units": "degrees_east"}),
-                "y_start": (("eddies"), [self.eddies[0].lat], {"units": "degrees_north"}),
+                "x_start": (("eddies"), [self.lon_start], {"units": "degrees_east"}),
+                "y_start": (("eddies"), [self.lat_start], {"units": "degrees_north"}),
                 "x_end": (("eddies"), [self.eddies[-1].lon], {"units": "degrees_east"}),
                 "y_end": (("eddies"), [self.eddies[-1].lat], {"units": "degrees_north"}),
-                "track_type": (("eddies"), [self.eddies[0].eddy_type]),
+                "track_type": (("eddies"), [self.track_type]),
             },
+            # Tracks are identified by their number, not by their position along eddies
+            coords={"eddies": ("eddies", [self.number], {"long_name": "Track number"})},
         )
 
 
@@ -357,6 +412,22 @@ class Tracks:
         Number of backward time steps for multi-step association.
     C : float, default 6.5
         Characteristic eddy drift speed (km/day).
+    prune : bool, default False
+        Keep only the current state needed to continue the tracking:
+        after each time step, the dead tracks, which can no longer be
+        associated, are removed, and the alive tracks keep only their last
+        ``max(nback, 5)`` eddies. See :meth:`prune`.
+    dt : float, optional
+        Time step of the tracking in seconds. Defaults to the mean interval
+        between the time steps of `eddies`. When it is unknown, with a single
+        time step, it is set by the first :meth:`refresh`.
+
+    Notes
+    -----
+    The parents of the eddies of a time step are the eddies of the previous
+    time steps that are at most ``nback`` time steps of `dt` before it. A time
+    step is located by its date, so a time step without eddy, which is not
+    written in the tracking file, does not shift the others.
     """
 
     def __init__(
@@ -364,57 +435,172 @@ class Tracks:
         eddies,
         nback,
         C=6.5,
+        prune=False,
+        dt=None,
         **attrs,
     ):
         self.eddies = eddies  #  EvolEddies object
         self.times = [e.time for e in eddies.eddies]  # corresponding time vector
         self.nback = nback
-        self._dt = eddies.dt
-        self._Tc = nback * eddies.dt
         self._C = C
-        self.nb_step = int(self._Tc / self._dt)  # maximum backward timesteps
+        self._set_dt(eddies.dt if dt is None else dt)
         self.nb_tracks = 0
+        self.prune_tracks = prune
         self.attrs = attrs
         self.track_eddies = {}  # list of tracks
 
+    def _set_dt(self, dt):
+        """Set the time step of the tracking in seconds, and the time scale"""
+        self._dt = dt
+        self._Tc = None if dt is None else self.nback * dt
+        self.nb_step = None if dt is None else int(self._Tc / self._dt)  # maximum backward timesteps
+
+    def _steps_between(self, time0, time1):
+        """Number of time steps of the tracking between two dates
+
+        Rounded, so that slightly irregular dates count as the expected number of
+        time steps, as the former selection by index did.
+        """
+        return int(round((time1 - time0) / np.timedelta64(1, "s") / self._dt))
+
+    def _parent_steps(self, i):
+        """Indices and intervals in seconds of the parent time steps of time step i
+
+        The time steps at most ``nback`` time steps of :attr:`dt` before time
+        step i, from the most recent one.
+        """
+        steps, dts = [], []
+        for j in range(i - 1, -1, -1):
+            k = self._steps_between(self.times[j], self.times[i])
+            if k > self.nback:
+                break
+            if k >= 1:
+                steps.append(j)
+                dts.append(self._dt * k)
+        return steps, dts
+
+    @property
+    def nkeep(self):
+        """Number of eddies kept per alive track when pruning
+
+        The last ``nback`` time steps give the parent eddies, and the last 5
+        eddies of a track give its mean radius and Rossby number.
+        """
+        return max(self.nback, 5)
+
+    def _is_alive(self, track, i):
+        """Whether a track can still be associated after the time step i
+
+        The next time step looks for parents up to ``nback`` time steps before it,
+        that is up to ``nback - 1`` time steps before time step i: a track whose
+        last eddy is older is dead. Time steps are located by their date.
+        """
+        return self._steps_between(track.times[-1], self.times[i]) <= self.nback - 1
+
+    def prune(self, i=None):
+        """Remove what is no longer needed to continue the tracking after time step i
+
+        The dead tracks are removed and the alive tracks keep only their last
+        :attr:`nkeep` eddies. The time steps are counted in the time steps of
+        the tracking (:attr:`dt`), not in days.
+
+        Parameters
+        ----------
+        i : int, optional
+            Index of the time step just processed, the last one by default.
+        """
+        if i is None:
+            i = len(self.times) - 1
+        for number in list(self.track_eddies):
+            track = self.track_eddies[number]
+            if not self._is_alive(track, i):
+                del self.track_eddies[number]
+            elif len(track.eddies) > self.nkeep:
+                track.eddies = track.eddies[-self.nkeep :]
+                track.times = track.times[-self.nkeep :]
+
     @classmethod
-    def reconstruct(cls, ds, nback, C=6.5):
-        """Reconstruct tracks from a tracked xarray dataset"""
+    def reconstruct(cls, ds, nback, C=6.5, prune=False):
+        """Reconstruct tracks from a tracked xarray dataset
+
+        The time step of the tracking is read in the ``tracking_dt`` attribute
+        when it exists, since the dates of a pruned file, or of a file with time
+        steps without eddy, are not regular. A pruned file must have been
+        written with at least `nback` backward time steps.
+        """
+        if int(ds.attrs.get("pruned", 0)) and int(ds.attrs.get("nbackward", nback)) < nback:
+            raise ValueError(
+                f"This pruned tracking file only holds the eddies needed for "
+                f"{ds.attrs['nbackward']} backward time steps: it cannot be updated "
+                f"with {nback} backward time steps"
+            )
         ## Reconstruct eddies
         eddies = seddies.EvolEddies2D.reconstruct(ds)
+        dt = float(ds.attrs["tracking_dt"]) if "tracking_dt" in ds.attrs else eddies.dt
         ## Reconstruct tracks
         track_eddies = {}  # dictionary of tracks
         for i in np.unique(ds.track_id):
             tmp = ds.where(ds.track_id == i, drop=True)  # select eddies belonging to track i
             trace_times = list(tmp.time.values)
-            trace_number = i
+            trace_number = int(i)
             trace_eddies = []
             for j in range(len(tmp.obs)):
                 trace_eddies.append(seddies.Eddy.reconstruct(tmp.isel(obs=j), track=True))
-            track_eddies[i] = Track.reconstruct(
+            # Global information of the track, read in the file since its first
+            # eddies may not be there
+            if "eddies" in ds.coords:
+                info = ds.sel(eddies=i)
+            else:  # former files: track numbers are the positions along eddies
+                info = ds.isel(eddies=int(i))
+            track_eddies[int(i)] = Track.reconstruct(
                 trace_eddies,
                 trace_times,
                 trace_number,
-                eddies.dt,
-                eddies.dt * nback,
+                dt,
+                None if dt is None else dt * nback,
                 C,
+                time_first=info.date_first_detection.values[()],
+                lon_start=float(info.x_start.values),
+                lat_start=float(info.y_start.values),
+                track_type=str(info.track_type.values),
             )
-        my_tracks = cls(eddies, nback, C)
+        my_tracks = cls(eddies, nback, C, prune=prune, dt=dt)
         my_tracks.track_eddies = track_eddies
-        my_tracks.nb_tracks = len(track_eddies)
+        # Next track number: the numbers are not contiguous once dead tracks are removed
+        my_tracks.nb_tracks = max(track_eddies) + 1 if track_eddies else 0
         return my_tracks
 
     @property
     def ds(self):
         ds = None
-        for nb_track in self.track_eddies:
+        # Sorted by number, as read back: numbers are reused in creation order when pruning
+        for nb_track in sorted(self.track_eddies):
             track = self.track_eddies[nb_track]
             if ds is None:
                 ds = track.ds
             else:
                 ds = xr.concat([ds, track.ds], dim="eddies")
         ds_eddies = self.eddies.ds
-        return xr.merge([ds_eddies, ds], compat="override")
+        if self.prune_tracks:
+            # Only the eddies still referenced by the alive tracks, identified by
+            # their track and time since a track has at most one eddy per time step
+            kept = {
+                (int(number), np.datetime64(time, "ns"))
+                for number, track in self.track_eddies.items()
+                for time in track.times
+            }
+            mask = [
+                (int(number), np.datetime64(time, "ns")) in kept
+                for number, time in zip(ds_eddies.track_id.values, ds_eddies.time.values)
+            ]
+            ds_eddies = ds_eddies.isel(obs=np.flatnonzero(mask))
+        ds = xr.merge([ds_eddies, ds], compat="override")
+        # Parameters needed to update the tracking from this file
+        if self._dt is not None:
+            ds.attrs["tracking_dt"] = float(self._dt)
+        ds.attrs["nbackward"] = int(self.nback)
+        ds.attrs["pruned"] = int(self.prune_tracks)
+        return ds
 
     def to_netcdf(self, path_nc):
         "Save to NetCDF format"
@@ -427,27 +613,44 @@ class Tracks:
             eddy.track_id = i  # update eddy track number
             self.nb_tracks += 1
 
+    def _new_track_number(self):
+        """Number of a new track
+
+        When pruning, the smallest number not used by an alive track, so that the
+        numbers do not grow forever: the numbers of dead tracks are reused.
+        Otherwise, the next number, so that a number identifies a single track
+        over the whole history.
+        """
+        if self.prune_tracks:
+            number = 0
+            while number in self.track_eddies:
+                number += 1
+            return number
+        return self.nb_tracks
+
+    def _track_step(self, i):
+        """Associate the eddies of time step i, then create or extend their tracks"""
+        t = self.times[i]
+        logger.debug("Tracking time step: %s", t)
+        new_eddies = self.eddies.eddies[i].eddies
+        steps, dts = self._parent_steps(i)
+        self.update_multi([self.eddies.eddies[j].eddies for j in steps], new_eddies, dts)
+        for eddy in new_eddies:
+            if eddy.track_id is None:  # Create a new track
+                number = self._new_track_number()
+                self.track_eddies[number] = Track(eddy, t, number, self._dt, self._Tc, self._C)
+                eddy.track_id = number  # update eddy track number
+                self.nb_tracks = max(self.nb_tracks, number + 1)
+
+            else:  ## append to existing track
+                self.track_eddies[eddy.track_id].update(eddy, t)
+        if self.prune_tracks:
+            self.prune(i)
+
     def track_steps(self):
         logger.info("Processing tracking steps")
         for i in range(1, len(self.times)):  # compute tracking on all following time steps
-            t = self.times[i]
-            logger.debug("Tracking time step: %s", t)
-            new_eddies = self.eddies.eddies[i].eddies
-            self.update_multi(
-                [self.eddies.eddies[i - k].eddies for k in range(1, min(i, self.nback) + 1)],
-                new_eddies,
-                [self._dt * k for k in range(1, min(i, self.nback) + 1)],
-            )
-            for eddy in new_eddies:
-                if eddy.track_id is None:  # Create a new track
-                    self.track_eddies[self.nb_tracks] = Track(
-                        eddy, t, self.nb_tracks, self._dt, self._Tc, self._C
-                    )
-                    eddy.track_id = self.nb_tracks  # update eddy track number
-                    self.nb_tracks += 1
-
-                else:  ## append to existing track
-                    self.track_eddies[eddy.track_id].update(eddy, t)
+            self._track_step(i)
 
     def track_step(self):
         """
@@ -455,24 +658,7 @@ class Tracks:
         Supposes the job has been done before for others.
         Useful for update concerns.
         """
-        i = len(self.times) - 1
-        t = self.times[i]
-        new_eddies = self.eddies.eddies[i].eddies
-        self.update_multi(
-            [self.eddies.eddies[i - k].eddies for k in range(1, min(i, self.nback) + 1)],
-            new_eddies,
-            [self._dt * k for k in range(1, min(i, self.nback) + 1)],
-        )
-        for eddy in new_eddies:
-            if eddy.track_id is None:  # Create a new track
-                self.track_eddies[self.nb_tracks] = Track(
-                    eddy, t, self.nb_tracks, self._dt, self._Tc, self._C
-                )
-                eddy.track_id = self.nb_tracks  # update eddy track number
-                self.nb_tracks += 1
-
-            else:  ## append to existing track
-                self.track_eddies[eddy.track_id].update(eddy, t)
+        self._track_step(len(self.times) - 1)
 
     def tracking(self):
         """compute the eddy tracking"""
@@ -490,12 +676,14 @@ class Tracks:
 
     def refresh(self, new_eddies):
         """refresh a track with a new Eddies object (next time)"""
+        if self._dt is None:  # tracking started from a single time step
+            self._set_dt((new_eddies.time - self.times[-1]) / np.timedelta64(1, "s"))
         self.eddies.add(new_eddies)
         self.times.append(new_eddies.time)
         self.track_step()
 
 
-def track_eddies(eddies, nback, C=6.5):
+def track_eddies(eddies, nback, C=6.5, prune=False):
     """Track eddies across time steps
 
     Parameters
@@ -509,6 +697,12 @@ def track_eddies(eddies, nback, C=6.5):
         and 1 or 2 days for numerical simulations.
     C : float, default 6.5
         Characteristic eddy drift speed (km/day).
+    prune : bool, default False
+        Keep only the current state needed to update the tracking with
+        :func:`update_tracks`: the alive tracks, which can still be
+        associated, and their last ``max(nback, 5)`` eddies. The numbers of
+        dead tracks are reused. Meant for operational runs, where the history
+        is not needed.
 
     Returns
     -------
@@ -520,33 +714,60 @@ def track_eddies(eddies, nback, C=6.5):
     >>> from shoot.eddies.track import track_eddies
     >>> tracks = track_eddies(evol_eddies, nback=10)  # doctest: +SKIP
     >>> tracks.to_netcdf("tracked.nc")  # doctest: +SKIP
+
+    Current state only, for daily updates:
+
+    >>> track_eddies(evol_eddies, nback=10, prune=True).to_netcdf("state.nc")  # doctest: +SKIP
     """
-    tracks = Tracks(eddies, nback, C=C)
+    tracks = Tracks(eddies, nback, C=C, prune=prune)
     tracks.tracking()
     return tracks
 
 
-def update_tracks(ds, new_eddies, nback, C=6.5):
+def update_tracks(ds, new_eddies, nback, C=6.5, prune=None):
     """Update tracking based on new eddies detection
 
     Parameters
     ----------
     ds : xarray.Dataset
-        Already tracked period.
+        Already tracked period, as written by :meth:`Tracks.to_netcdf`.
     new_eddies : Eddies2D
-        Detections at the new time step.
+        Detections at the new time step. They get their track numbers, so a
+        new detection is needed for each update.
     nback : int
         Number of backward time steps for eddy tracking.
         Typically around 10 days for satellite altimetry
         and 1 or 2 days for numerical simulations.
+        A pruned file cannot be updated with more backward time steps than it
+        was written with.
     C : float, default 6.5
         Characteristic eddy drift speed (km/day).
+    prune : bool, optional
+        Keep only the current state, see :func:`track_eddies`. By default, as
+        the tracking file (``pruned`` attribute), so that a pruned file stays
+        pruned from one update to the next.
 
     Returns
     -------
     Tracks
         Updated tracks object.
+
+    Example
+    -------
+    Daily update of a pruned tracking file:
+
+    >>> import xarray as xr
+    >>> from shoot.eddies.track import update_tracks
+    >>> with xr.open_dataset("state.nc") as ds:  # doctest: +SKIP
+    ...     tracks = update_tracks(ds.load(), new_eddies, nback=10)
+    >>> tracks.to_netcdf("state.nc")  # doctest: +SKIP
     """
-    tracks = Tracks.reconstruct(ds, nback, C=C)
+    if any(eddy.track_id is not None for eddy in new_eddies.eddies):
+        raise ValueError(
+            "The new eddies are already tracked: detect them again for each update of a tracking"
+        )
+    if prune is None:
+        prune = bool(int(ds.attrs.get("pruned", 0)))
+    tracks = Tracks.reconstruct(ds, nback, C=C, prune=prune)
     tracks.refresh(new_eddies)
     return tracks

@@ -684,8 +684,11 @@ class Eddy:
     @classmethod
     def reconstruct(cls, ds, track):
         if track:
-            eddy_type = str(ds.track_type[int(ds.track_id.values)].values)
             track_id = int(ds.track_id.values)
+            if "eddies" in ds.coords:  # tracks identified by their number
+                eddy_type = str(ds.track_type.sel(eddies=track_id).values)
+            else:  # former files: track numbers are the positions along eddies
+                eddy_type = str(ds.track_type[track_id].values)
         else:
             eddy_type = str(ds.eddy_type.values)
             track_id = None

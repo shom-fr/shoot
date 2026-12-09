@@ -66,6 +66,24 @@ Detect and track in one go
 
     shoot eddies track currents_2024.nc --to-netcdf tracks.nc --plot
 
+Operational daily tracking
+--------------------------
+
+Initialize a current state file once, then update it every day with the file of the day. With
+``--prune``, the state file only keeps the running tracks and stays small:
+
+.. code-block:: bash
+
+    # Once
+    shoot eddies track duacs_20240101-20240110.nc --nbackward 10 --prune --to-netcdf state.nc
+
+    # Every day
+    shoot eddies track duacs_$(date +%Y%m%d).nc --update state.nc --nbackward 10 \
+        --to-netcdf state_new.nc && mv state_new.nc state.nc
+
+See :ref:`cli_shoot_eddies_track_operational` for the content of the state file and the rules to
+follow.
+
 Acoustic impact of the eddies of a CROCO simulation
 ---------------------------------------------------
 
@@ -192,6 +210,9 @@ entry per track along the ``eddies`` dimension:
     * - Variable
       - Description
       - Units
+    * - ``eddies`` (coordinate)
+      - track number, the ``track_id`` of its eddies
+      -
     * - ``date_first_detection``, ``date_last_detection``
       - first and last dates of the track
       -
@@ -204,6 +225,32 @@ entry per track along the ``eddies`` dimension:
     * - ``track_type``
       - ``cyclone`` or ``anticyclone``
       -
+
+The tracks are sorted by number. Select the variables of a track by its number,
+``ds.sel(eddies=track_id)``, not by position: with ``--prune``, the numbers are not contiguous.
+Files written before the ``eddies`` coordinate are still read by position.
+
+The global attributes also give the parameters needed to update the tracking with ``--update``:
+
+.. list-table::
+    :header-rows: 1
+    :widths: 20 65 15
+
+    * - Attribute
+      - Description
+      - Units
+    * - ``tracking_dt``
+      - time step of the tracking, absent when the tracking has a single date
+      - s
+    * - ``nbackward``
+      - number of backward time steps of the tracking
+      -
+    * - ``pruned``
+      - 1 if the file only holds the current state (``--prune``), 0 otherwise
+      -
+
+With ``--prune``, only the tracks that can still be continued and their last
+``max(nbackward, 5)`` eddies are written, see :ref:`cli_shoot_eddies_track_operational`.
 
 See :ref:`indepth_eddies_tracking` for the tracking algorithm.
 
