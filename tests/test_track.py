@@ -296,15 +296,21 @@ def _synthetic_eddy(time, lon, lat):
     )  # fmt: skip
 
 
-def _synthetic_eddies(day):
+def _synthetic_eddies(day, empty=(), scenario=SCENARIO):
+    """Synthetic eddies of a day, none on the empty days"""
     time = DAY0 + np.timedelta64(day, "D")
-    eddies = [_synthetic_eddy(time, *SCENARIO[name][day]) for name in SCENARIO if day in SCENARIO[name]]
+    eddies = [
+        _synthetic_eddy(time, *scenario[name][day])
+        for name in scenario
+        if day in scenario[name] and day not in empty
+    ]
     return Eddies2D(time, eddies, 50.0, 120.0, 5.0)
 
 
-def _synthetic_tracks(ndays, nback=2, prune=False):
+def _synthetic_tracks(ndays, nback=2, prune=False, empty=(), scenario=SCENARIO):
     """Track the synthetic eddies of the first ndays days"""
-    tracks = Tracks(EvolEddies2D([_synthetic_eddies(day) for day in range(ndays)]), nback, prune=prune)
+    eddies = EvolEddies2D([_synthetic_eddies(day, empty, scenario) for day in range(ndays)])
+    tracks = Tracks(eddies, nback, prune=prune)
     tracks.tracking()
     return tracks
 
@@ -410,12 +416,25 @@ class TestPrune:
         xr.testing.assert_identical(tracks.ds, _synthetic_tracks(10, prune=True).ds)
 
 
-def _pruned_state(ndays, tmp_path):
-    """Pruned tracking file of the first ndays days, read back"""
-    path = tmp_path / f"state_{ndays}.nc"
-    _synthetic_tracks(ndays, prune=True).ds.to_netcdf(path)
+def _write_read(tracks, path):
+    tracks.ds.to_netcdf(path)
     with xr.open_dataset(path) as ds:
         return ds.load()
+
+
+def _pruned_state(ndays, tmp_path, prune=True, empty=(), scenario=SCENARIO):
+    """Tracking file of the first ndays days, pruned by default, read back"""
+    tracks = _synthetic_tracks(ndays, prune=prune, empty=empty, scenario=scenario)
+    return _write_read(tracks, tmp_path / f"state_{ndays}.nc")
+
+
+def _daily_updates(ds, start, end, tmp_path, nback=2, prune=True, empty=(), scenario=SCENARIO):
+    """Update a tracking file day by day, writing and reading it each day"""
+    for day in range(start, end):
+        tracks = Tracks.reconstruct(ds, nback=nback, prune=prune)
+        tracks.refresh(_synthetic_eddies(day, empty, scenario))
+        ds = _write_read(tracks, tmp_path / f"update_{day}.nc")
+    return ds
 
 
 class TestTrackNumbers:
@@ -449,12 +468,86 @@ class TestTrackNumbers:
     @pytest.mark.parametrize("start", [2, 4, 5, 7])
     def test_daily_updates_equal_continuous_pruning(self, tmp_path, start):
         """Pruned tracking then daily updates of the pruned file give the same file"""
-        ds = _pruned_state(start, tmp_path)
-        for day in range(start, 10):
-            tracks = Tracks.reconstruct(ds, nback=2, prune=True)
-            tracks.refresh(_synthetic_eddies(day))
-            path = tmp_path / f"update_{day}.nc"
-            tracks.ds.to_netcdf(path)
-            with xr.open_dataset(path) as ds_day:
-                ds = ds_day.load()
+        ds = _daily_updates(_pruned_state(start, tmp_path), start, 10, tmp_path)
         xr.testing.assert_identical(ds, _synthetic_tracks(10, prune=True).ds)
+
+
+class TestTrackingParameters:
+    """Time step and parameters of the tracking stored in the file"""
+
+    @pytest.mark.parametrize("prune", [False, True])
+    def test_attributes(self, prune):
+        ds = _synthetic_tracks(4, prune=prune).ds
+        assert ds.attrs["tracking_dt"] == 86400.0
+        assert ds.attrs["nbackward"] == 2
+        assert ds.attrs["pruned"] == int(prune)
+
+    def test_time_step_read_in_file(self, tmp_path):
+        """The time step comes from the file, not from its irregular dates"""
+        ds = _pruned_state(6, tmp_path, empty=(4,))  # dates 0 to 3 and 5: mean interval 1.25 day
+        assert EvolEddies2D.reconstruct(ds).dt == 1.25 * 86400
+        assert Tracks.reconstruct(ds, nback=2)._dt == 86400.0
+
+    def test_former_file_without_attributes(self, tmp_path):
+        """Without attributes, the time step is the mean interval, as before"""
+        ds = _pruned_state(4, tmp_path, prune=False)
+        ds.attrs = {k: v for k, v in ds.attrs.items() if k not in ("tracking_dt", "nbackward", "pruned")}
+        tracks = Tracks.reconstruct(ds, nback=2)
+        assert tracks._dt == 86400.0
+        assert tracks._Tc == 2 * 86400.0
+
+    @pytest.mark.parametrize(
+        "prune, nback, ok", [(True, 2, True), (True, 1, True), (True, 3, False), (False, 3, True)]
+    )
+    def test_nbackward_of_pruned_file(self, tmp_path, prune, nback, ok):
+        """A pruned file cannot be updated with more backward time steps than it holds"""
+        ds = _pruned_state(4, tmp_path, prune=prune)  # written with nback = 2
+        if ok:
+            Tracks.reconstruct(ds, nback=nback, prune=prune)
+        else:
+            with pytest.raises(ValueError, match="pruned tracking file"):
+                Tracks.reconstruct(ds, nback=nback, prune=prune)
+
+    @pytest.mark.parametrize("prune", [False, True])
+    def test_start_from_single_time_step(self, tmp_path, prune):
+        """A tracking started from one date gets its time step from the first update"""
+        ds = _pruned_state(1, tmp_path, prune=prune)
+        assert "tracking_dt" not in ds.attrs
+        ds = _daily_updates(ds, 1, 6, tmp_path, prune=prune)
+        xr.testing.assert_identical(ds, _synthetic_tracks(6, prune=prune).ds)
+
+
+#: E is missing at days 4 and 5 and comes back at the same place at day 6. With
+#: nback = 2, day 3 is too old to be a parent of day 6: E then starts a new track.
+GAP_SCENARIO = {
+    "A": SCENARIO["A"],
+    "E": {day: (9.0, 40.0) for day in range(10) if day not in (4, 5)},
+}
+
+
+class TestTimeStepWithoutEddy:
+    """A time step without eddy is not written, but must not shift the parents"""
+
+    @pytest.mark.parametrize("prune", [False, True])
+    @pytest.mark.parametrize("start", [4, 5, 6])
+    def test_daily_updates_equal_continuous_tracking(self, tmp_path, prune, start):
+        """Day 4 has no eddy: updates after it give the continuous tracking"""
+        kw = dict(prune=prune, empty=(4,), scenario=GAP_SCENARIO)
+        ds = _pruned_state(start, tmp_path, **kw)
+        assert DAY0 + np.timedelta64(4, "D") not in ds.time.values
+        ds = _daily_updates(ds, start, 10, tmp_path, **kw)
+        continuous = _synthetic_tracks(10, **kw).ds
+        xr.testing.assert_identical(ds, continuous)
+        # E starts a new track at day 6
+        e_tracks = np.unique(continuous.track_id.values[continuous.x_cen.values == 9.0])
+        assert len(e_tracks) == (1 if prune else 2)
+
+    def test_parents_located_by_date(self, tmp_path):
+        """After a file without day 4, the parents of day 6 are days 5 and nothing before"""
+        ds = _pruned_state(6, tmp_path, prune=False, empty=(4,))
+        tracks = Tracks.reconstruct(ds, nback=2)
+        tracks.eddies.add(_synthetic_eddies(6))
+        tracks.times.append(DAY0 + np.timedelta64(6, "D"))
+        steps, dts = tracks._parent_steps(len(tracks.times) - 1)
+        assert [tracks.times[j] for j in steps] == [DAY0 + np.timedelta64(5, "D")]
+        assert dts == [86400.0]
