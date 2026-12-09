@@ -17,7 +17,7 @@ import pytest
 import xarray as xr
 
 from shoot.grid import Grid2D
-from shoot.hydrology import Field2D
+from shoot.hydrology import Field2D, has_acoustic_impact
 from shoot.sofar import SOFAREddy, acoustic_points_sofar
 
 EARTH_RADIUS = 6371e3
@@ -434,3 +434,45 @@ class TestAcousticPointsSofar:
             assert float(e.acoustic_impact) == float(e_ref.acoustic_impact)
             np.testing.assert_array_equal(e.ecs_insides, e_ref.ecs_insides)
             np.testing.assert_array_equal(e.ecs_outsides, e_ref.ecs_outsides)
+
+
+class TestOnlyMissing:
+    """acoustic_points_sofar(only_missing=True): eddies that already have an impact are kept"""
+
+    @pytest.mark.parametrize("form", ["detected", "reconstructed"])
+    def test_keep_known_impact(self, zone_ab, form):
+        """A has an impact (from a PV file for instance): it is kept, B is computed"""
+        eddies = make_eddies(SPEC_A, SPEC_B, form=form)
+        eddies.eddies[0].acoustic_impact = 2.5
+        acoustic_points_sofar(eddies, sofar_dataset(zone_ab), only_missing=True)
+        assert eddies.eddies[0].acoustic_impact == 2.5
+        assert not hasattr(eddies.eddies[0], "ecs_insides")  # not computed
+        assert float(eddies.eddies[1].acoustic_impact) == pytest.approx(IMPACT_B)
+
+    def test_known_eddy_still_excluded(self, zone_ab):
+        """The outside points of B still exclude the area of A, whose impact is kept"""
+        ref = make_eddies(SPEC_A, SPEC_B)
+        acoustic_points_sofar(ref, sofar_dataset(zone_ab))
+        eddies = make_eddies(SPEC_A, SPEC_B)
+        eddies.eddies[0].acoustic_impact = 0.5
+        acoustic_points_sofar(eddies, sofar_dataset(zone_ab), only_missing=True)
+        np.testing.assert_array_equal(eddies.eddies[1].ecs_outsides, ref.eddies[1].ecs_outsides)
+
+    def test_nan_impact_computed(self, zone_ab):
+        eddies = make_eddies(SPEC_A, SPEC_B)
+        eddies.eddies[0].acoustic_impact = np.nan
+        acoustic_points_sofar(eddies, sofar_dataset(zone_ab), only_missing=True)
+        assert float(eddies.eddies[0].acoustic_impact) == pytest.approx(IMPACT_A)
+
+    def test_default_recomputes_all(self, zone_ab):
+        eddies = make_eddies(SPEC_A, SPEC_B)
+        eddies.eddies[0].acoustic_impact = 2.5
+        acoustic_points_sofar(eddies, sofar_dataset(zone_ab))
+        assert float(eddies.eddies[0].acoustic_impact) == pytest.approx(IMPACT_A)
+
+    @pytest.mark.parametrize(
+        "impact, expected", [(None, False), (np.nan, False), (0.0, True), (1.5, True), (np.float32(2), True)]
+    )
+    def test_has_acoustic_impact(self, impact, expected):
+        eddy = SimpleNamespace() if impact is None else SimpleNamespace(acoustic_impact=impact)
+        assert has_acoustic_impact(eddy) is expected

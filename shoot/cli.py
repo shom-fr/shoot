@@ -751,6 +751,7 @@ Inputs: a data file, then a detection or tracking file. The data file is:
   - with --acoustic-sofar: SOFAR features (z_sld, z_min_ops, z_max_ops) on a horizontal grid.
 The eddies file is a netcdf file, or a "plan vecteur" (PV) file with --pv. A PV file has no
 boundary contour: it is the maximum velocity contour scaled by --eff-factor around the center.
+With --pv, the eddies with an impact class (Tendance) keep it, unless --recompute-impact.
 
 Outputs: a netcdf file of the eddies of the selected date and a figure of their acoustic impact.
 """
@@ -800,6 +801,12 @@ def add_arguments_eddies_diags(parser):
         "contour [default: 1.3]",
         type=float,
     )
+    pv.add_argument(
+        "--recompute-impact",
+        help="with --pv: compute the acoustic impact of all the eddies, not only of those without "
+        "Tendance in the PV file",
+        action="store_true",
+    )
     _add_output_args(
         parser,
         "eddies.diags.nc",
@@ -841,6 +848,8 @@ def main_eddies_diags(parser, args):
     else:
         if args.eff_factor is not None:
             logger.warning("--eff-factor ignored without --pv")
+        if args.recompute_impact:
+            logger.warning("--recompute-impact ignored without --pv: all the impacts are computed")
         try:
             ds_eddies = xr.open_dataset(args.nc_data_files[1])
         except ValueError as e:  # no engine can read it, such as a text PV file
@@ -896,17 +905,25 @@ def main_eddies_diags(parser, args):
         logger.warning("Density diagnostics not yet implemented")
 
     if args.acoustic_shoot or args.acoustic_sofar:
+        # With a PV file, keep the impacts read from Tendance
+        only_missing = args.pv and not args.recompute_impact
+        if only_missing:
+            nb_known = sum(shydrology.has_acoustic_impact(eddy) for eddy in eddies_r.eddies)
+            logger.info(
+                f"Acoustic impact of {len(eddies_r.eddies) - nb_known} eddies, "
+                f"{nb_known} kept from the PV file"
+            )
         if args.acoustic_shoot:
             # anomaly construction
-            shydrology.compute_anomalies(eddies_r, ds_3d.cs, r_factor=args.rfactor)
+            shydrology.compute_anomalies(eddies_r, ds_3d.cs, r_factor=args.rfactor, only_missing=only_missing)
 
             # acoustic points
-            sacoustic.acoustic_points(eddies_r)
+            sacoustic.acoustic_points(eddies_r, only_missing=only_missing)
             background = smeta.get_ssh(ds_3d, errors="ignore")
             title = "SSH"
 
         else:
-            ssofar.acoustic_points_sofar(eddies_r, ds_3d, r_factor=args.rfactor)
+            ssofar.acoustic_points_sofar(eddies_r, ds_3d, r_factor=args.rfactor, only_missing=only_missing)
             background = ds_3d["z_sld"] if "z_sld" in ds_3d else None
             title = "Surface duct thickness"
 
