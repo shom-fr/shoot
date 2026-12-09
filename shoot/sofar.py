@@ -62,7 +62,7 @@ import functools
 import numpy as np
 
 from . import grid as sgrid
-from .hydrology import Field2D
+from .hydrology import Field2D, has_acoustic_impact
 
 #: SOFAR variables read by :class:`SOFAREddy`
 SOFAR_VARIABLES = ["z_sld", "z_min_global", "z_max_global", "z_min_ops", "z_max_ops"]
@@ -315,7 +315,7 @@ class SOFAREddy:
         return d
 
 
-def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
+def acoustic_points_sofar(eddies, sofar, r_factor=1.2, only_missing=False):
     """Compute the acoustic impact of all the eddies from SOFAR features
 
     For each eddy, a :class:`SOFAREddy` compares the SOFAR features inside
@@ -335,6 +335,11 @@ def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
     r_factor : float, default 1.2
         Half size of the search box, as a factor of the radius of the
         eddy boundary contour. It is doubled until outside points are found.
+    only_missing : bool, default False
+        Skip the eddies that already have an acoustic impact
+        (:func:`shoot.hydrology.has_acoustic_impact`), such as eddies read
+        from a PV file with a ``Tendance``. They keep it, and still exclude
+        their area from the outside points of the other eddies.
 
     Notes
     -----
@@ -364,6 +369,8 @@ def acoustic_points_sofar(eddies, sofar, r_factor=1.2):
     grid = sgrid.Grid2D(sofar)
 
     for i, eddy in enumerate(eddies.eddies):
+        if only_missing and has_acoustic_impact(eddy):
+            continue
         acous = SOFAREddy(Field2D(eddy, eddies, sofar, r_factor=r_factor, grid=grid))
         eddy.ecs_insides = acous.ecs_insides
         eddy.ecs_outsides = acous.ecs_outsides

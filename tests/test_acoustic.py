@@ -1,5 +1,6 @@
 """Tests for shoot.acoustic module"""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -7,6 +8,7 @@ import pytest
 import xarray as xr
 
 import shoot.acoustic as sacoustic
+from shoot.hydrology import compute_anomalies
 
 
 @pytest.fixture
@@ -319,3 +321,22 @@ def test_different_profile_types(profile_type):
     # All should return valid numbers or NaN
     assert isinstance(ecs, (int, float, np.floating, np.integer)) or np.isnan(ecs)
     assert isinstance(mcp, (int, float, np.floating, np.integer)) or np.isnan(mcp)
+
+
+class TestOnlyMissing:
+    """compute_anomalies and acoustic_points skip the eddies that already have an impact"""
+
+    def test_skip_known_impacts(self):
+        # No anomaly nor 3D data: they would fail if the eddies were not skipped
+        eddies = SimpleNamespace(
+            eddies=[SimpleNamespace(acoustic_impact=0.5), SimpleNamespace(acoustic_impact=2.5)]
+        )
+        compute_anomalies(eddies, None, only_missing=True)
+        sacoustic.acoustic_points(eddies, only_missing=True)
+        assert [e.acoustic_impact for e in eddies.eddies] == [0.5, 2.5]
+        assert not any(hasattr(e, "anomaly") for e in eddies.eddies)
+
+    def test_default_computes_all(self):
+        eddies = SimpleNamespace(eddies=[SimpleNamespace(acoustic_impact=0.5)])
+        with pytest.raises(AttributeError, match="anomaly"):
+            sacoustic.acoustic_points(eddies)

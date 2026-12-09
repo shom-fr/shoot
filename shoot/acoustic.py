@@ -12,6 +12,7 @@ import xarray as xr
 from scipy.signal import argrelmax, argrelmin
 
 from . import meta as smeta
+from .hydrology import has_acoustic_impact
 
 
 def _ilmax(profile):
@@ -475,7 +476,7 @@ class AcousEddy:
         return iminc
 
 
-def acoustic_points(eddies):
+def acoustic_points(eddies, only_missing=False):
     """Compute acoustic impact for all eddies
 
     Adds acoustic parameters (ecs, iminc, mcp) inside and outside
@@ -485,12 +486,19 @@ def acoustic_points(eddies):
     ----------
     eddies : Eddies2D
         Collection of eddies with anomaly attributes.
+    only_missing : bool, default False
+        Skip the eddies that already have an acoustic impact
+        (:func:`shoot.hydrology.has_acoustic_impact`), such as eddies read
+        from a PV file with a ``Tendance``. Use the same option with
+        :func:`shoot.hydrology.compute_anomalies`.
 
     Notes
     -----
     Modifies eddies in-place by adding acoustic attributes.
     """
     for eddy in eddies.eddies:
+        if only_missing and has_acoustic_impact(eddy):
+            continue
         acous = AcousEddy(eddy.anomaly)
         eddy.ecs_insides = acous.ecs_insides
         eddy.ecs_outsides = acous.ecs_outsides

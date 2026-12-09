@@ -70,6 +70,71 @@ EDDY_DIAG_ATTRS = {
     },
 }
 
+#: Global attributes that describe eddies read from a PV file (:meth:`Eddies2D.from_pv`)
+PV_ATTRS = ("source", "pv_file", "eff_factor", "eff_contour")
+
+#: Acoustic impact read from the class ``Tendance`` of a PV file: the center of the class
+PV_TENDANCE_IMPACT = {1: 0.5, 2: 1.5, 3: 2.5}
+
+
+def impact_to_tendance(impact):
+    """Class of an acoustic impact, written as ``Tendance`` in a PV file
+
+    Parameters
+    ----------
+    impact : float or None
+
+    Returns
+    -------
+    int or str
+        1 if the impact is < 1 (low impact), 2 if it is in [1, 2[ (impact),
+        3 if it is >= 2 (high impact), ``"-"`` if it is None or NaN.
+    """
+    if impact is None or not np.isfinite(impact):
+        return "-"
+    return 1 if impact < 1 else 2 if impact < 2 else 3
+
+
+def tendance_to_impact(tendance):
+    """Acoustic impact from the class ``Tendance`` of a PV file
+
+    Parameters
+    ----------
+    tendance : str or None
+        Value of ``Tendance``: 1, 2 or 3, None if missing.
+
+    Returns
+    -------
+    float or None
+        Center of the class (:data:`PV_TENDANCE_IMPACT`): 0.5, 1.5 or 2.5,
+        None if missing.
+
+    Raises
+    ------
+    ValueError
+        If the value is not a class.
+    """
+    if tendance is None:
+        return
+    try:
+        return PV_TENDANCE_IMPACT[int(tendance)]
+    except (ValueError, KeyError):
+        raise ValueError(
+            f"Unknown Tendance {tendance!r}: expected one of {', '.join(map(str, PV_TENDANCE_IMPACT))}"
+        ) from None
+
+
+def _read_km(ds, name):
+    """Read a global attribute such as ``"50 km"`` as a float, None if absent or unknown"""
+    value = ds.attrs.get(name)
+    if value is None:
+        return
+    value = str(value).removesuffix("km").strip()
+    if value == "None":
+        return
+    return float(value)
+
+
 #: Minimal estimated sequential time (s) of the processing of the center
 #: candidates of a single field to automatically process them in parallel
 PARAL_MIN_SECONDS = 2.0
@@ -569,10 +634,7 @@ class GriddedEddy2D:
         return out
 
     def lignes(self, nb_eddy, date):
-        if hasattr(self, 'acoustic_impact'):
-            tendance = 2 if self.acoustic_impact < 1 else 3
-        else:
-            tendance = '-'
+        tendance = impact_to_tendance(getattr(self, "acoustic_impact", None))
         "provide the expected lignes for plan vecteur format"
         lignes_tmp = [
             f"{'Nom':<38}{f'A{nb_eddy:02d}':<3}\n",
@@ -621,6 +683,16 @@ class GriddedEddy2D:
             out["ellipse"] = self.ellipse.plot(ax=ax, lw=lw / 2, **kw)
             out["velmax"] = ax.plot(self.vmax_contour.lon, self.vmax_contour.lat, "--", lw=lw, **kw)
         return out
+
+
+def _mean_distance(lons, lats, lon_center, lat_center):
+    """Mean distance in meters of the points of a closed contour to a center
+
+    The last point, equal to the first one, is not counted twice.
+    """
+    xdist = sgeo.deg2m(lons[:-1] - lon_center, lat_center)
+    ydist = sgeo.deg2m(lats[:-1] - lat_center)
+    return float(np.mean(np.sqrt(xdist**2 + ydist**2)))
 
 
 class Eddy:
@@ -725,6 +797,141 @@ class Eddy:
                 setattr(eddy, name, float(ds[name].values))
         return eddy
 
+    @classmethod
+    def from_pv(cls, block, eff_factor=1.3, npts=50):
+        """Reconstruct an eddy from a block of a "plan vecteur" (PV) file
+
+        A PV block contains the maximum velocity contour, the center, the
+        ellipse, the maximum velocity and the rotation of the eddy
+        (see :mod:`shoot.pv`). The other attributes are deduced from them:
+
+        - the maximum velocity contour is closed and resampled to `npts`
+          points with :func:`shoot.core.contours.smooth_contour`. A contour of
+          `npts` points written by :meth:`Eddies2D.to_pv` is unchanged;
+        - ``vmax_radius`` is the mean distance of the contour to the center,
+          ``vmax_length`` the length of the contour, and
+          ``ro = vmax / (f vmax_radius)``. They are approximations: at the
+          detection, they are computed on the raw contour, around the grid
+          point of the center (a few % of difference);
+        - the boundary contour is not in a PV file: it is the maximum velocity
+          contour scaled by `eff_factor` around the center, and ``eff_radius``
+          and ``eff_length`` are computed on it;
+        - the ellipse is centered on the eddy center, with the axes
+          (``Longueur(km)``, ``Largeur(km)``) and the orientation of the block.
+          If one of them is missing, the ellipse is fitted on the contour;
+        - the maximum velocity is NaN if missing, and so is the Rossby number;
+        - the eddy is not tracked (``track_id = None``) and the grid indices
+          ``i`` and ``j`` are unknown (-1).
+
+        The acoustic impact is not in a PV file, only its class ``Tendance``:
+        ``acoustic_impact`` is the center of the class (1 -> 0.5, 2 -> 1.5,
+        3 -> 2.5, see :func:`impact_to_tendance`), and is not set if the class is
+        missing (``-``) or unknown (with a warning).
+
+        Parameters
+        ----------
+        block : shoot.pv.PVBlock
+            Eddy block, as in :attr:`shoot.pv.PV.eddies`.
+        eff_factor : float, default 1.3
+            Scaling factor of the boundary contour with respect to the maximum
+            velocity contour. 1 gives the same contour.
+        npts : int, default 50
+            Number of points of the contours.
+
+        Returns
+        -------
+        Eddy
+
+        Raises
+        ------
+        shoot.pv.PVError
+            If the block is not a valid eddy, or if its contour has less than
+            three distinct points.
+        """
+        from .. import pv as spv  # shoot.pv imports shoot, which imports this module
+        from .. import shoot_warn
+
+        block.check_eddy()
+        if eff_factor <= 0:
+            raise ValueError(f"eff_factor must be positive: {eff_factor}")
+        lon, lat = block.center
+
+        # Maximum velocity contour
+        x, y = block.lon, block.lat
+        if x[0] != x[-1] or y[0] != y[-1]:
+            x, y = np.append(x, x[0]), np.append(y, y[0])
+        if len(np.unique(block.points, axis=0)) < 3:
+            raise spv.PVError(f"Less than 3 distinct points in the contour of eddy {block.where}")
+        try:
+            x_vmax, y_vmax = ccontours.smooth_contour(x, y, npts=npts)
+        except ValueError as e:
+            raise spv.PVError(f"Cannot resample the contour of eddy {block.where}: {e}") from None
+        vmax_radius = _mean_distance(x_vmax, y_vmax, lon, lat)
+        vmax_length = ccontours.contour_steps(x_vmax, y_vmax)[2]
+
+        # Boundary contour
+        x_eff = lon + eff_factor * (x_vmax - lon)
+        y_eff = lat + eff_factor * (y_vmax - lat)
+        eff_radius = _mean_distance(x_eff, y_eff, lon, lat)
+        eff_length = ccontours.contour_steps(x_eff, y_eff)[2]
+
+        # Ellipse
+        axes = [block.get_float(key) for key in ("Longueur(km)", "Largeur(km)", "Orientation/E(deg)")]
+        if None in axes:
+            fitted = Ellipse.from_coords(x_vmax, y_vmax)
+            a, b, angle = fitted.a, fitted.b, fitted.angle
+        else:
+            a, b, angle = axes[0] / 2, axes[1] / 2, axes[2]
+        ellipse = Ellipse.reconstruct(lon, lat, a, b, angle)
+
+        # Rossby number
+        vmax = block.get_float("Module_de_vitesse(m/s)")
+        vmax = np.nan if vmax is None else vmax
+        f = 2 * sdyn.OMEGA * np.sin(np.deg2rad(lat))
+        ro = vmax / (f * vmax_radius)
+
+        eddy = cls(
+            block.date.astype("M8[ns]"),
+            lon,
+            lat,
+            -1,
+            -1,
+            ro,
+            block.eddy_type,
+            None,
+            False,
+            ellipse.radius,
+            ellipse.length,
+            eff_radius,
+            eff_length,
+            vmax_radius,
+            vmax_length,
+            vmax,
+            x_eff,
+            y_eff,
+            x_vmax,
+            y_vmax,
+            lon,
+            lat,
+            a,
+            b,
+            angle,
+        )
+
+        # Acoustic impact from its class
+        try:
+            impact = tendance_to_impact(block.get("Tendance"))
+        except ValueError:
+            shoot_warn(
+                f"Unknown Tendance {block.get('Tendance')!r} in eddy {block.where}, expected "
+                f"{', '.join(map(str, PV_TENDANCE_IMPACT))}: no acoustic impact",
+                stacklevel=3,
+            )
+            impact = None
+        if impact is not None:
+            eddy.acoustic_impact = impact
+        return eddy
+
     def contains_points(self, lons, lats):
         points = np.array([lons, lats]).T
         return snum.points_in_polygon(
@@ -762,10 +969,7 @@ class Eddy:
         return out
 
     def lignes(self, nb_eddy, date):
-        if hasattr(self, 'acoustic_impact'):
-            tendance = 2 if self.acoustic_impact < 1 else 3
-        else:
-            tendance = '-'
+        tendance = impact_to_tendance(getattr(self, "acoustic_impact", None))
         "provide the expected lignes for plan vecteur format"
         lignes_tmp = [
             f"{'Nom':<38}{f'A{nb_eddy:02d}':<3}\n",
@@ -819,27 +1023,97 @@ class Eddies2D:
         Window size (km) used for contour fitting.
     min_radius : float
         Minimum eddy radius (km).
+    attrs : dict, optional
+        Additional global attributes of :attr:`ds`, such as the origin of
+        eddies read from a PV file (:meth:`from_pv`).
+
+    Detection parameters may be None when unknown, as for eddies read from a
+    PV file: they are then not written to :attr:`ds`.
     """
 
-    def __init__(self, time, eddies, window_center, window_fit, min_radius):
+    def __init__(self, time, eddies, window_center, window_fit, min_radius, attrs=None):
         self.time = time
         self.eddies = eddies  # list of 2DRawEddies or Eddy object
         self.window_center = window_center
         self.window_fit = window_fit
         self.min_radius = min_radius
+        self.attrs = {} if attrs is None else dict(attrs)
 
     @classmethod
     def reconstruct(cls, ds):
-        window_center = float(ds.window_center[:-3])
-        window_fit = float(ds.window_fit[:-3])
-        min_radius = float(ds.min_radius[:-3])
+        window_center = _read_km(ds, "window_center")
+        window_fit = _read_km(ds, "window_fit")
+        min_radius = _read_km(ds, "min_radius")
+        attrs = {name: ds.attrs[name] for name in PV_ATTRS if name in ds.attrs}
         eddies = []
         track = hasattr(ds, "track_type")  # if ds.eddy_type.dims[0] == "obs" else True
         for i in range(len(ds.obs)):
             eddies.append(Eddy.reconstruct(ds.isel(obs=i), track))
             if i == 0:
                 time = ds.isel(obs=i).time.values
-        return cls(time, eddies, window_center, window_fit, min_radius)
+        return cls(time, eddies, window_center, window_fit, min_radius, attrs=attrs)
+
+    @classmethod
+    def from_pv(cls, path, window_center=None, window_fit=None, min_radius=None, eff_factor=1.3, npts=50):
+        """Reconstruct eddies from a "plan vecteur" (PV) file
+
+        Each eddy block of the file gives an :class:`Eddy`, built by
+        :meth:`Eddy.from_pv`: see it for what is read from the file and what is
+        deduced or approximated. Front blocks and other blocks are ignored.
+
+        Parameters
+        ----------
+        path : str
+            Path of the PV file.
+        window_center, window_fit, min_radius : float, optional
+            Detection parameters (km), not in a PV file. When None, they are
+            not written to :attr:`ds`.
+        eff_factor : float, default 1.3
+            Scaling factor of the boundary contour with respect to the maximum
+            velocity contour.
+        npts : int, default 50
+            Number of points of the contours.
+
+        Returns
+        -------
+        Eddies2D
+            Its time is the date of the eddies. A file without eddy gives no
+            eddy, at the date of the fronts if they have a single one,
+            otherwise at an unknown date (None).
+
+        Raises
+        ------
+        shoot.pv.PVError
+            If an eddy block is not valid, or if the eddies are not all at
+            the same date.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            from shoot.eddies.eddies2d import Eddies2D
+
+            eddies = Eddies2D.from_pv("structures.pv")
+            ds = eddies.ds
+        """
+        from .. import pv as spv  # shoot.pv imports shoot, which imports this module
+
+        pv = spv.read_pv(path)
+        dates = pv.dates
+        if pv.eddies and len(dates) > 1:
+            raise spv.PVError(
+                f"The eddies of PV file {str(path)!r} are not all at the same date: "
+                + ", ".join(str(date) for date in dates)
+            )
+        time = dates[0].astype("M8[ns]") if len(dates) == 1 else None
+        eddies = [Eddy.from_pv(block, eff_factor=eff_factor, npts=npts) for block in pv.eddies]
+        attrs = {
+            "source": "plan vecteur",
+            "pv_file": os.path.basename(str(path)),
+            "eff_factor": float(eff_factor),
+            "eff_contour": f"maximum velocity contour scaled by {eff_factor:g} around the center",
+        }
+        return cls(time, eddies, window_center, window_fit, min_radius, attrs=attrs)
 
     def test_eddy(eddy, min_radius):
         if eddy.is_eddy(min_radius):
@@ -1141,12 +1415,19 @@ class Eddies2D:
             {**common_data, **type_specific_data},
             coords={"time": (("obs"), np.repeat(self.time, len(self.eddies)))},
             attrs={
-                "window_center": f"{self.window_center} km",
-                "window_fit": f"{self.window_fit} km",
-                "min_radius": f"{self.min_radius} km",
+                **{
+                    name: f"{value} km"
+                    for name, value in [
+                        ("window_center", self.window_center),
+                        ("window_fit", self.window_fit),
+                        ("min_radius", self.min_radius),
+                    ]
+                    if value is not None
+                },
                 "project": "SHOOT",
                 "institution": "SHOM",
                 "contact": "jean.baptiste.roustan@shom.fr",
+                **self.attrs,
             },
         )
         for name, attrs in EDDY_VAR_ATTRS.items():
@@ -1242,6 +1523,65 @@ class EvolEddies2D:
             eddies_tmp.clean_track()
             eddies += eddies_tmp.eddies
         return cls(eddies)
+
+    @classmethod
+    def from_pv(cls, paths, window_center=None, window_fit=None, min_radius=None, eff_factor=1.3, npts=50):
+        """Reconstruct a time series of eddies from "plan vecteur" (PV) files
+
+        Each file gives an :class:`Eddies2D` with :meth:`Eddies2D.from_pv`, and
+        they are sorted by date, for instance to track them with
+        :func:`~shoot.eddies.track.track_eddies`.
+
+        Parameters
+        ----------
+        paths : list of str
+            Paths of the PV files, one per date, in any order.
+        window_center, window_fit, min_radius, eff_factor, npts
+            See :meth:`Eddies2D.from_pv`.
+
+        Returns
+        -------
+        EvolEddies2D
+
+        Raises
+        ------
+        shoot.pv.PVError
+            If a file is not valid, has no date (no eddy nor front), or if two
+            files are at the same date.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            from glob import glob
+
+            from shoot.eddies.eddies2d import EvolEddies2D
+            from shoot.eddies.track import track_eddies
+
+            evol = EvolEddies2D.from_pv(glob("pv/*.pv"))
+            tracks = track_eddies(evol, nbackward=10)
+        """
+        from .. import pv as spv  # shoot.pv imports shoot, which imports this module
+
+        eddies = [
+            Eddies2D.from_pv(
+                path,
+                window_center=window_center,
+                window_fit=window_fit,
+                min_radius=min_radius,
+                eff_factor=eff_factor,
+                npts=npts,
+            )
+            for path in paths
+        ]
+        for path, eddies2d in zip(paths, eddies):
+            if eddies2d.time is None:
+                raise spv.PVError(f"PV file {str(path)!r} has no date: no eddy nor front with a single date")
+        times = [eddies2d.time for eddies2d in eddies]
+        if len(set(times)) < len(times):
+            same = sorted(str(path) for path, time in zip(paths, times) if times.count(time) > 1)
+            raise spv.PVError("PV files at the same date: " + ", ".join(same))
+        return cls(sorted(eddies, key=lambda eddies2d: eddies2d.time))
 
     @classmethod
     def reconstruct(cls, ds):
@@ -1360,15 +1700,11 @@ class EvolEddies2D:
 
     @property
     def ds(self):
-        ds = None
-        for eddies in self.eddies:  # warning ifno eddies have been detected it crashes
-            if len(eddies.eddies) == 0:
-                continue
-            if ds is None:
-                ds = eddies.ds
-            else:
-                ds = xr.concat([ds, eddies.ds], dim="obs")
-        return ds
+        dss = [eddies.ds for eddies in self.eddies if len(eddies.eddies)]
+        if not dss:
+            return
+        # attributes that differ, such as the PV file name, are dropped
+        return xr.concat(dss, dim="obs", combine_attrs="drop_conflicts")
 
     @property
     def ds_track(self):

@@ -624,7 +624,17 @@ class Anomaly:
             return np.abs(self.anomaly[iref])
 
 
-def compute_anomalies(eddies, dens, nz=100, r_factor=1.2, eddy_type=True):
+def has_acoustic_impact(eddy):
+    """Whether an eddy already has an acoustic impact that is not NaN
+
+    Such as an eddy read from a PV file with a ``Tendance``
+    (:meth:`shoot.eddies.eddies2d.Eddy.from_pv`).
+    """
+    impact = getattr(eddy, "acoustic_impact", None)
+    return impact is not None and bool(np.isfinite(impact))
+
+
+def compute_anomalies(eddies, dens, nz=100, r_factor=1.2, eddy_type=True, only_missing=False):
     """Add anomaly to detected eddies
 
     Parameters
@@ -637,6 +647,11 @@ def compute_anomalies(eddies, dens, nz=100, r_factor=1.2, eddy_type=True):
         Number of vertical interpolation levels.
     r_factor : float, default 1.2
         Radius factor for background profile selection.
+    only_missing : bool, default False
+        Skip the eddies that already have an acoustic impact
+        (:func:`has_acoustic_impact`), as :func:`shoot.acoustic.acoustic_points`
+        does with the same option. They still exclude their area from the
+        outside profiles of the other eddies.
 
     Notes
     -----
@@ -649,4 +664,6 @@ def compute_anomalies(eddies, dens, nz=100, r_factor=1.2, eddy_type=True):
     >>> eddies.eddies[0].anomaly.core_depth  # doctest: +SKIP
     """
     for eddy in eddies.eddies:
+        if only_missing and has_acoustic_impact(eddy):
+            continue
         eddy.anomaly = Anomaly(eddy, eddies, dens, r_factor=r_factor, nz=nz, eddy_type=eddy_type)

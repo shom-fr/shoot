@@ -10,6 +10,7 @@ This section covers the detection, tracking, and analysis of mesoscale ocean edd
 
    indepth_eddies_detection
    indepth_eddies_tracking
+   indepth_eddies_pv
 
 What are Ocean Eddies?
 -----------------------
@@ -369,6 +370,7 @@ Further Reading
 **Comprehensive guides**:
    - :ref:`indepth_eddies_detection` - Complete detection guide
    - :ref:`indepth_eddies_tracking` - Complete tracking guide
+   - :ref:`indepth_eddies_pv` - Eddies read from and written to plan vecteur files
 
 **Algorithm details**:
    - :ref:`algos.eddies` - Mathematical description
