@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from shoot.eddies.eddies2d import EvolEddies2D
+from shoot.eddies.eddies2d import Eddies2D, Eddy, EvolEddies2D
 from shoot.eddies.track import Track, Tracks, track_eddies
 
 
@@ -268,3 +268,140 @@ class TestTracksStartInformation:
         ds_again = Tracks.reconstruct(truncated, nback=1).ds
         for name in TRACK_INFO:
             np.testing.assert_array_equal(ds_again[name].values, ds[name].values)
+
+
+# %% Pruning
+
+DAY0 = np.datetime64("2024-01-01T00:00:00", "ns")
+
+#: Synthetic tracks: day -> position. The tracks are 2 degrees apart and move by
+#: 0.01 degree a day, so that their associations are obvious.
+SCENARIO = {
+    "A": {day: (1.0 + 0.01 * day, 40.0) for day in range(10)},  # lives all along
+    "B": {day: (3.0, 40.0) for day in range(3)},  # disappears after day 2
+    "C": {day: (5.0 + 0.01 * day, 40.0) for day in range(10) if day != 2},  # gap at day 2
+    "D": {day: (7.0, 40.0) for day in range(5, 10)},  # appears at day 5
+}
+
+
+def _synthetic_eddy(time, lon, lat):
+    """Reconstructed eddy of radius 20 km with circular contours"""
+    angles = np.linspace(0, 2 * np.pi, 8)
+    x = lon + 0.2 * np.cos(angles)
+    y = lat + 0.2 * np.sin(angles)
+    return Eddy(
+        time, lon, lat, 0, 0, 0.1, "cyclone", None, False,
+        20.0, 125.0, 25.0, 157.0, 20e3, 125e3, 0.3,
+        x, y, x, y, lon, lat, 20.0, 20.0, 0.0,
+    )  # fmt: skip
+
+
+def _synthetic_eddies(day):
+    time = DAY0 + np.timedelta64(day, "D")
+    eddies = [_synthetic_eddy(time, *SCENARIO[name][day]) for name in SCENARIO if day in SCENARIO[name]]
+    return Eddies2D(time, eddies, 50.0, 120.0, 5.0)
+
+
+def _synthetic_tracks(ndays, nback=2, prune=False):
+    """Track the synthetic eddies of the first ndays days"""
+    tracks = Tracks(EvolEddies2D([_synthetic_eddies(day) for day in range(ndays)]), nback, prune=prune)
+    tracks.tracking()
+    return tracks
+
+
+def _track_names(tracks):
+    """Scenario name and days of each track"""
+    names = {}
+    for number, track in tracks.track_eddies.items():
+        days = [int((time - DAY0) / np.timedelta64(1, "D")) for time in track.times]
+        lon = track.eddies[-1].lon
+        name = min(SCENARIO, key=lambda n: abs(SCENARIO[n].get(days[-1], (np.inf,))[0] - lon))
+        names[name] = (number, days)
+    return names
+
+
+class TestPrune:
+    """Removal of the dead tracks and of the old eddies of the alive tracks"""
+
+    def test_scenario_tracking(self):
+        """Without pruning, the scenario gives the expected tracks"""
+        names = _track_names(_synthetic_tracks(10))
+        assert names == {
+            "A": (0, list(range(10))),
+            "B": (1, [0, 1, 2]),
+            "C": (2, [0, 1] + list(range(3, 10))),
+            "D": (3, list(range(5, 10))),
+        }
+
+    def test_nkeep(self):
+        eddies = EvolEddies2D([_synthetic_eddies(0), _synthetic_eddies(1)])
+        assert Tracks(eddies, 2).nkeep == 5
+        assert Tracks(eddies, 8).nkeep == 8
+
+    @pytest.mark.parametrize("ndays, alive", [(4, True), (5, False)])
+    def test_dead_track(self, ndays, alive):
+        """With nback = 2, B (last seen at day 2) can be a parent at day 4, not at day 5"""
+        names = _track_names(_synthetic_tracks(ndays, prune=True))
+        assert ("B" in names) == alive
+
+    def test_gap_shorter_than_nback(self):
+        """C, missing at day 2, stays alive and is associated again at day 3"""
+        names = _track_names(_synthetic_tracks(4, prune=True))
+        assert names["C"] == (2, [0, 1, 3])
+
+    @pytest.mark.parametrize("nback, nkeep", [(2, 5), (8, 8)])
+    def test_last_eddies_kept(self, nback, nkeep):
+        """The alive tracks keep their last max(nback, 5) eddies"""
+        full = _synthetic_tracks(10, nback=nback).track_eddies
+        pruned = _synthetic_tracks(10, nback=nback, prune=True).track_eddies
+        assert set(pruned) <= set(full)
+        for number, track in pruned.items():
+            assert len(track.eddies) == min(nkeep, len(full[number].eddies))
+            positions = [(eddy.lon, eddy.lat) for eddy in track.eddies]
+            assert positions == [(eddy.lon, eddy.lat) for eddy in full[number].eddies[-nkeep:]]
+            assert track.times == full[number].times[-nkeep:]
+
+    def test_same_associations(self):
+        """Pruning does not change the associations"""
+        full = _track_names(_synthetic_tracks(10))
+        pruned = _track_names(_synthetic_tracks(10, prune=True))
+        assert set(pruned) == {"A", "C", "D"}
+        for name, (number, days) in pruned.items():
+            assert full[name][0] == number
+            assert full[name][1][-len(days) :] == days
+
+    def test_parent_window_kept(self):
+        """All the eddies of the last nback time steps are kept"""
+        tracks = _synthetic_tracks(10, nback=2, prune=True)
+        kept = {id(eddy) for track in tracks.track_eddies.values() for eddy in track.eddies}
+        for step in tracks.eddies.eddies[-2:]:
+            assert all(id(eddy) in kept for eddy in step.eddies)
+
+    def test_ds(self):
+        """The pruned file holds the alive tracks, their kept eddies and their start"""
+        ds_full = _synthetic_tracks(10).ds
+        tracks = _synthetic_tracks(10, prune=True)
+        ds = tracks.ds
+        np.testing.assert_array_equal(ds.eddies.values, sorted(tracks.track_eddies))
+        assert ds.sizes["obs"] == sum(len(track.eddies) for track in tracks.track_eddies.values())
+        for number in ds.eddies.values:
+            obs = ds.time.values[ds.track_id.values == number]
+            np.testing.assert_array_equal(np.sort(obs), tracks.track_eddies[number].times)
+            for name in TRACK_INFO + ["date_last_detection", "x_end", "y_end"]:
+                assert ds[name].sel(eddies=number).values == ds_full[name].sel(eddies=number).values
+
+    def test_ds_without_prune_unchanged(self):
+        """Without pruning, all the tracks and eddies are written"""
+        tracks = _synthetic_tracks(10)
+        ds = tracks.ds
+        assert ds.sizes["obs"] == sum(len(SCENARIO[name]) for name in SCENARIO)
+        np.testing.assert_array_equal(ds.eddies.values, [0, 1, 2, 3])
+
+    def test_update_from_pruned_file(self, tmp_path):
+        """Updating a pruned file gives the same file as pruning all along"""
+        path = tmp_path / "state.nc"
+        _synthetic_tracks(9, prune=True).ds.to_netcdf(path)
+        with xr.open_dataset(path) as ds:
+            tracks = Tracks.reconstruct(ds.load(), nback=2, prune=True)
+        tracks.refresh(_synthetic_eddies(9))
+        xr.testing.assert_identical(tracks.ds, _synthetic_tracks(10, prune=True).ds)
