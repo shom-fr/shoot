@@ -17,6 +17,7 @@ from . import hydrology as shydrology
 from . import log as slog
 from . import meta as smeta
 from . import plot as splot
+from . import pv as spv
 from . import sofar as ssofar
 from .eddies import eddies2d as seddies
 from .eddies import track as strack
@@ -748,6 +749,8 @@ Diagnostics of already detected or tracked eddies at one date.
 Inputs: a data file, then a detection or tracking file. The data file is:
   - with --acoustic-shoot: 3D temperature, salinity and depth (or a sound speed variable cs);
   - with --acoustic-sofar: SOFAR features (z_sld, z_min_ops, z_max_ops) on a horizontal grid.
+The eddies file is a netcdf file, or a "plan vecteur" (PV) file with --pv. A PV file has no
+boundary contour: it is the maximum velocity contour scaled by --eff-factor around the center.
 
 Outputs: a netcdf file of the eddies of the selected date and a figure of their acoustic impact.
 """
@@ -756,7 +759,7 @@ Outputs: a netcdf file of the eddies of the selected date and a figure of their 
 def add_arguments_eddies_diags(parser):
     parser.add_argument(
         "nc_data_files",
-        help="data netcdf file, then detection or tracking netcdf file",
+        help="data netcdf file, then detection or tracking netcdf file (PV file with --pv)",
         nargs=2,
         type=str,
     )
@@ -785,6 +788,18 @@ def add_arguments_eddies_diags(parser):
         help="date (yyyy-mm-dd), the nearest date of the data file is used, the last date by default",
         type=str,
     )
+    pv = parser.add_argument_group("plan vecteur", "Read the eddies from a PV file.")
+    pv.add_argument(
+        "--pv",
+        help="the eddies file is a plan vecteur (PV) file at a single date, instead of a netcdf file",
+        action="store_true",
+    )
+    pv.add_argument(
+        "--eff-factor",
+        help="with --pv: scaling factor of the boundary contour with respect to the maximum velocity "
+        "contour [default: 1.3]",
+        type=float,
+    )
     _add_output_args(
         parser,
         "eddies.diags.nc",
@@ -812,7 +827,26 @@ def main_eddies_diags(parser, args):
     _load_meta(args, logger)
 
     # Open files
-    ds_eddies = xr.open_dataset(args.nc_data_files[1])
+    if args.pv:
+        eff_factor = 1.3 if args.eff_factor is None else args.eff_factor
+        if eff_factor <= 0:
+            parser.error(f"--eff-factor must be positive: {eff_factor}")
+        try:
+            eddies_r = seddies.Eddies2D.from_pv(args.nc_data_files[1], eff_factor=eff_factor)
+        except spv.PVError as e:
+            parser.error(str(e))
+        if not eddies_r.eddies:
+            parser.error(f"No eddies found in the PV file {args.nc_data_files[1]}")
+        logger.info(f"{len(eddies_r.eddies)} eddies read from the PV file, at {eddies_r.time}")
+    else:
+        if args.eff_factor is not None:
+            logger.warning("--eff-factor ignored without --pv")
+        try:
+            ds_eddies = xr.open_dataset(args.nc_data_files[1])
+        except ValueError as e:  # no engine can read it, such as a text PV file
+            parser.error(
+                f"Cannot read {args.nc_data_files[1]} as a netcdf file (use --pv for a PV file): {e}"
+            )
     ds_3d = xr.open_mfdataset(args.nc_data_files[0])
 
     # Compute the sound celerity
@@ -840,16 +874,23 @@ def main_eddies_diags(parser, args):
         logger.warning("No time in the data file: --date only selects the eddies")
         date = np.datetime64(args.date)
 
-    # Select the same day in the eddies file
-    if date is not None and "time" in ds_eddies:
-        date = np.datetime64(date, "D")
-        logger.info(f"Selecting the eddies of {date}")
-        ds_eddies = _sel_eddies(ds_eddies, date)
-        if ds_eddies.sizes.get("obs", 0) == 0:
-            parser.error(f"No eddies found at {date} in {args.nc_data_files[1]}")
+    if args.pv:
+        # A PV file has a single date: check it against the data
+        if date is not None and np.datetime64(date, "D") != np.datetime64(eddies_r.time, "D"):
+            logger.warning(
+                f"The eddies of the PV file are at {eddies_r.time}, not on the day of the data: {date}"
+            )
+    else:
+        # Select the same day in the eddies file
+        if date is not None and "time" in ds_eddies:
+            date = np.datetime64(date, "D")
+            logger.info(f"Selecting the eddies of {date}")
+            ds_eddies = _sel_eddies(ds_eddies, date)
+            if ds_eddies.sizes.get("obs", 0) == 0:
+                parser.error(f"No eddies found at {date} in {args.nc_data_files[1]}")
 
-    # eddies reconstruction
-    eddies_r = seddies.Eddies2D.reconstruct(ds_eddies)
+        # eddies reconstruction
+        eddies_r = seddies.Eddies2D.reconstruct(ds_eddies)
 
     if args.density:
         logger.warning("Density diagnostics not yet implemented")

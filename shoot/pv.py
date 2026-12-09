@@ -354,13 +354,21 @@ class PV:
 
 
 def _read_lines(path):
-    """Read the lines of a text file in UTF-8, or Latin-1 if it is not UTF-8"""
+    """Read the lines of a text file in UTF-8, or Latin-1 if it is not UTF-8
+
+    Raises
+    ------
+    PVError
+        If the file is binary, such as a netcdf file.
+    """
+    with open(path, "rb") as f:
+        content = f.read()
+    if b"\x00" in content:
+        raise PVError(f"{str(path)!r} is not a PV file: it is a binary file")
     try:
-        with open(path, encoding="utf-8") as f:
-            return f.read().splitlines()
+        return content.decode("utf-8").splitlines()
     except UnicodeDecodeError:
-        with open(path, encoding="latin-1") as f:
-            return f.read().splitlines()
+        return content.decode("latin-1").splitlines()
 
 
 def _split_line(line):

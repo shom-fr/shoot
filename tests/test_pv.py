@@ -189,6 +189,12 @@ class TestTolerance:
         path.write_bytes(text.encode("latin-1"))
         assert read_pv(path).eddies[0].get("Commentaire") == "éè"
 
+    def test_binary(self, tmp_path):
+        path = tmp_path / "eddies.nc"
+        path.write_bytes(b"CDF\x01\x00\x00\x00\x00NomPV TOTO\n")
+        with pytest.raises(PVError, match="not a PV file: it is a binary file"):
+            read_pv(path)
+
     def test_rotation_case(self, tmp_path):
         text = EDDY.replace("Cyclonique", "ANTICYCLONIQUE")
         assert read_pv(write(tmp_path, header(1, 0) + text)).eddies[0].eddy_type == "anticyclone"
