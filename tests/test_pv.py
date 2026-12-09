@@ -1,0 +1,268 @@
+"""Tests for the reader of "plan vecteur" files: shoot.pv"""
+
+import re
+import warnings
+
+import numpy as np
+import pytest
+
+from shoot import ShootWarning
+from shoot.eddies.eddies2d import Eddies2D, Eddy
+from shoot.pv import PVError, parse_pair, parse_pv, read_pv
+
+DATE = np.datetime64("2024-01-31T00:00")
+
+
+def make_eddy(lon, lat, radius_deg, eddy_type, vmax=0.2, npts=50):
+    """Circular :class:`Eddy` with only what :meth:`Eddies2D.to_pv` needs"""
+    theta = np.linspace(0, 2 * np.pi, npts)
+    x = lon + radius_deg * np.cos(theta)
+    y = lat + radius_deg * np.sin(theta)
+    return Eddy(
+        DATE, lon, lat, 0, 0, 0.1, eddy_type, None, False, 30.0, 190.0, 40.0, 250.0, 30e3, 190e3,
+        vmax, x, y, x, y, lon, lat, 32.0, 28.0, 45.0,
+    )  # fmt: skip
+
+
+@pytest.fixture
+def shoot_pv(tmp_path):
+    """PV file written by :meth:`Eddies2D.to_pv` with two eddies"""
+    eddies = [make_eddy(14.5, 33.3, 0.3, "anticyclone"), make_eddy(18.0, 35.0, 0.2, "cyclone", vmax=0.35)]
+    path = tmp_path / "shoot.pv"
+    Eddies2D(DATE, eddies, 50, 120, 20).to_pv(path, name_pv="TEST")
+    return path, eddies
+
+
+# Front block from another tool: key column of 37 characters, no rotation
+FRONT = """\
+Nom                                  GTA05
+Reference                            5
+Commentaire                          -
+Indice_de_fiabilite                  -
+Antecedents                          -
+Gisements                            /oceano/SOAP35/workspace/MO2/temp29.CFS
+Origines                             MODELsea_water_temperature
+Date                                 2024-01-31/00:00
+Suivi                                /A5/-
+Liste_Points(lon/lat)
+18.3333/34.7500
+18.5000/34.9000
+"""
+
+EDDY = """\
+Nom                                   A00
+Reference                             0
+Date                                  2024-01-31/00:00
+Liste_Points(lon/lat)
+14.0000/33.0000
+14.1000/33.1000
+14.0000/33.2000
+14.0000/33.0000
+Centre(lon/lat)                       14.0500/33.1000
+Sens_de_rotation                      Cyclonique
+"""
+
+
+def header(nb_eddies, nb_fronts, nb_zones=0):
+    return (
+        f"NomPV       MIX\nTypePV      PVT\nNb_Tourb    {nb_eddies:>4}\n"
+        f"Nb_Front    {nb_fronts:>4}\nNb_ZE       {nb_zones:>4}\n\n\n"
+    )
+
+
+def write(tmp_path, text, name="test.pv"):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class TestParsers:
+    def test_pair(self):
+        assert parse_pair("18.3333/34.7500") == (18.3333, 34.75)
+        assert parse_pair(" -5.5 / -1e-1 ") == (-5.5, -0.1)
+
+    @pytest.mark.parametrize("text", ["Surface(km2)  4798", "-", "1/2/3", "a/b", ""])
+    def test_not_a_pair(self, text):
+        assert parse_pair(text) is None
+
+
+class TestShootPV:
+    """PV files written by Eddies2D.to_pv"""
+
+    def test_header(self, shoot_pv):
+        pv = read_pv(shoot_pv[0])
+        assert pv.name == "TEST"
+        assert pv.header == {"NomPV": "TEST", "TypePV": "PVT", "Nb_Tourb": 2, "Nb_Front": 0, "Nb_ZE": 0}
+
+    def test_blocks(self, shoot_pv):
+        pv = read_pv(shoot_pv[0])
+        assert [block.name for block in pv.eddies] == ["A00", "A01"]
+        assert pv.fronts == pv.others == []
+        np.testing.assert_array_equal(pv.dates, [DATE])
+
+    def test_values(self, shoot_pv):
+        path, eddies = shoot_pv
+        for block, eddy in zip(read_pv(path).eddies, eddies):
+            assert block.date == DATE
+            assert block.eddy_type == eddy.eddy_type
+            np.testing.assert_allclose(block.center, (eddy.lon, eddy.lat), atol=1e-4)
+            np.testing.assert_allclose(block.lon, eddy.x_vmax, atol=1e-4)
+            np.testing.assert_allclose(block.lat, eddy.y_vmax, atol=1e-4)
+            assert block.get_float("Longueur(km)") == pytest.approx(2 * eddy.ellipse.a, abs=0.05)
+            assert block.get_float("Largeur(km)") == pytest.approx(2 * eddy.ellipse.b, abs=0.05)
+            assert block.get_float("Orientation/E(deg)") == pytest.approx(eddy.ellipse.angle, abs=0.05)
+            assert block.get_float("Module_de_vitesse(m/s)") == pytest.approx(eddy.vmax, abs=5e-4)
+
+    def test_missing_values(self, shoot_pv):
+        block = read_pv(shoot_pv[0]).eddies[0]
+        assert "Tendance" in block.fields
+        assert block.get("Tendance") is None
+        assert block.get_float("Tendance") is None
+        assert block.get("Commentaire", "default") == "default"
+        assert block.get("Gisements") == "toto.gisement"
+
+    def test_no_warning(self, shoot_pv):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            read_pv(shoot_pv[0])
+
+
+class TestFronts:
+    def test_mixed(self, tmp_path):
+        path = write(tmp_path, header(1, 1) + FRONT + "\n\n" + EDDY)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            pv = read_pv(path)
+        assert [block.name for block in pv.fronts] == ["GTA05"]
+        assert [block.name for block in pv.eddies] == ["A00"]
+        assert pv.others == []
+
+    def test_front_content(self, tmp_path):
+        front = read_pv(write(tmp_path, header(0, 1) + FRONT)).fronts[0]
+        assert front.kind == "front"
+        assert front.get("Gisements") == "/oceano/SOAP35/workspace/MO2/temp29.CFS"
+        assert front.get("Commentaire") is None
+        np.testing.assert_array_equal(front.points, [[18.3333, 34.75], [18.5, 34.9]])
+
+    def test_eddy_after_front_without_blank_line(self, tmp_path):
+        pv = read_pv(write(tmp_path, header(1, 1) + FRONT + EDDY))
+        assert len(pv.fronts[0].points) == 2
+        assert len(pv.eddies[0].points) == 4
+
+    def test_front_with_rotation(self, tmp_path):
+        """The name decides: a GT block is a front even with a rotation"""
+        pv = read_pv(write(tmp_path, header(0, 1) + FRONT + "Sens_de_rotation  Cyclonique\n"))
+        assert len(pv.fronts) == 1
+        assert pv.eddies == []
+
+    def test_fronts_only(self, tmp_path):
+        pv = read_pv(write(tmp_path, header(0, 1) + FRONT))
+        assert pv.eddies == []
+        np.testing.assert_array_equal(pv.dates, [DATE])
+
+    def test_empty(self, tmp_path):
+        pv = read_pv(write(tmp_path, header(0, 0)))
+        assert pv.blocks == []
+        assert len(pv.dates) == 0
+
+
+class TestTolerance:
+    def test_key_column_width(self, tmp_path):
+        text = EDDY.replace("Sens_de_rotation                      ", "Sens_de_rotation ")
+        block = read_pv(write(tmp_path, header(1, 0) + text)).eddies[0]
+        assert block.eddy_type == "cyclone"
+
+    def test_blank_lines_inside_block(self, tmp_path):
+        text = EDDY.replace("Centre", "\n\nCentre")
+        block = read_pv(write(tmp_path, header(1, 0) + text)).eddies[0]
+        assert block.center == (14.05, 33.1)
+        assert len(block.points) == 4
+
+    def test_latin1(self, tmp_path):
+        text = header(1, 0) + EDDY.replace("Reference", "Commentaire   éè\nReference")
+        path = tmp_path / "latin1.pv"
+        path.write_bytes(text.encode("latin-1"))
+        assert read_pv(path).eddies[0].get("Commentaire") == "éè"
+
+    def test_rotation_case(self, tmp_path):
+        text = EDDY.replace("Cyclonique", "ANTICYCLONIQUE")
+        assert read_pv(write(tmp_path, header(1, 0) + text)).eddies[0].eddy_type == "anticyclone"
+
+    def test_date_with_seconds(self, tmp_path):
+        text = EDDY.replace("2024-01-31/00:00", "2024-01-31/12:30:15")
+        date = read_pv(write(tmp_path, header(1, 0) + text)).eddies[0].date
+        assert date == np.datetime64("2024-01-31T12:30:15")
+
+    def test_duplicate_key(self, tmp_path):
+        text = EDDY.replace("Reference                             0", "Reference  0\nReference  1")
+        with pytest.warns(ShootWarning, match="Duplicate key 'Reference'"):
+            block = read_pv(write(tmp_path, header(1, 0) + text)).eddies[0]
+        assert block.get("Reference") == "0"
+
+    def test_parse_lines(self):
+        pv = parse_pv((header(1, 0) + EDDY).splitlines())
+        assert pv.path is None
+        assert len(pv.eddies) == 1
+
+
+class TestChecks:
+    def test_count_eddies(self, tmp_path):
+        with pytest.warns(ShootWarning, match="1 eddy blocks but Nb_Tourb = 2"):
+            read_pv(write(tmp_path, header(2, 0) + EDDY))
+
+    def test_count_fronts(self, tmp_path):
+        with pytest.warns(ShootWarning, match="0 front or other blocks but Nb_Front"):
+            read_pv(write(tmp_path, header(1, 1) + EDDY))
+
+    def test_other_block(self, tmp_path):
+        other = "Nom    ZE01\nDate   2024-01-31/00:00\n"
+        with pytest.warns(ShootWarning, match="neither an eddy nor a front"):
+            pv = read_pv(write(tmp_path, header(1, 0, 1) + EDDY + other))
+        assert [block.name for block in pv.others] == ["ZE01"]
+
+    def test_no_check(self, tmp_path):
+        text = EDDY.replace("Cyclonique", "Inconnu")
+        pv = read_pv(write(tmp_path, header(2, 0) + text), check=False)
+        assert len(pv.eddies) == 1
+
+    @pytest.mark.parametrize("key", ["Date", "Centre(lon/lat)"])
+    def test_missing_field(self, tmp_path, key):
+        text = "".join(line + "\n" for line in EDDY.splitlines() if not line.startswith(key))
+        with pytest.raises(PVError, match=rf"Missing field\(s\) {re.escape(key)} in eddy block 'A00'"):
+            read_pv(write(tmp_path, header(1, 0) + text))
+
+    def test_missing_value(self, tmp_path):
+        text = EDDY.replace("14.0500/33.1000", "-")
+        with pytest.raises(PVError, match="Missing field"):
+            read_pv(write(tmp_path, header(1, 0) + text))
+
+    def test_no_point(self, tmp_path):
+        lines = EDDY.splitlines()
+        text = "".join(line + "\n" for line in lines if parse_pair(line) is None or line.startswith("Centre"))
+        with pytest.raises(PVError, match="No point"):
+            read_pv(write(tmp_path, header(1, 0) + text))
+
+    def test_unknown_rotation(self, tmp_path):
+        text = EDDY.replace("Cyclonique", "Inconnu")
+        with pytest.raises(PVError, match="Unknown rotation 'Inconnu' of block 'A00' \\(line 8\\)"):
+            read_pv(write(tmp_path, header(1, 0) + text))
+
+    def test_bad_date(self, tmp_path):
+        text = EDDY.replace("2024-01-31/00:00", "31/01/2024")
+        with pytest.raises(PVError, match="Cannot read the date '31/01/2024'"):
+            read_pv(write(tmp_path, header(1, 0) + text))
+
+    def test_bad_center(self, tmp_path):
+        text = EDDY.replace("14.0500/33.1000", "14.05;33.1")
+        with pytest.raises(PVError, match="Cannot read the center"):
+            read_pv(write(tmp_path, header(1, 0) + text))
+
+    def test_bad_number(self, tmp_path):
+        block = read_pv(
+            write(
+                tmp_path,
+                header(1, 0) + EDDY.replace("Reference                             0", "Reference  x"),
+            )
+        ).eddies[0]
+        with pytest.raises(PVError, match="Cannot read Reference"):
+            block.get_float("Reference")

@@ -33,6 +33,7 @@ coordinates and dimensions from metadata with :mod:`xoa`.
     shoot.profiles
     shoot.profiles.download
     shoot.profiles.profiles
+    shoot.pv
     shoot.sofar
 
 Numeric core
