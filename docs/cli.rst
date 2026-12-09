@@ -37,7 +37,7 @@ Commands
       - detection files written by :command:`shoot eddies detect`
       - tracked eddies (netcdf)
     * - :ref:`shoot eddies diags <cli_shoot_eddies_diags>`
-      - 3D data or SOFAR features, and a detection or tracking file
+      - 3D data or SOFAR features, and a detection or tracking file, or a plan vecteur file
       - eddies of one date (netcdf), map of their acoustic impact (png)
 
 
@@ -94,6 +94,20 @@ Acoustic impact of the eddies of a CROCO simulation
 
     # Acoustic impact from the SOFAR features computed from the same simulation
     shoot eddies diags sofar.croco.features.nc eddies.nc --acoustic-sofar --meta-file croco
+
+Acoustic impact of the eddies of a plan vecteur
+-----------------------------------------------
+
+The eddies of a "plan vecteur" (PV) file, written by SHOOT or by another tool, are read with
+``--pv``. Only the eddies without acoustic impact class (``Tendance``) are computed:
+
+.. code-block:: bash
+
+    shoot eddies diags sofar.croco.features.nc structures.pv --pv --acoustic-sofar \
+        --meta-file croco --to-netcdf structures.diags.nc
+
+See :ref:`indepth_eddies_pv` for what is read from a PV file and how the missing boundary
+contour is replaced.
 
 
 Input files
@@ -194,7 +208,8 @@ observation per eddy along the ``obs`` dimension. The contours are sampled along
       - 1
 
 The global attributes give the detection parameters (``window_center``, ``window_fit``,
-``min_radius``). With ``--all``, the eddies of all the dates are concatenated along ``obs``.
+``min_radius``), when they are known. For eddies read from a plan vecteur file, ``source``,
+``pv_file``, ``eff_factor`` and ``eff_contour`` give their origin (:ref:`indepth_eddies_pv`). With ``--all``, the eddies of all the dates are concatenated along ``obs``.
 
 Tracked eddies
 --------------
